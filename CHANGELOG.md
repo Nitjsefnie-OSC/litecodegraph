@@ -6,6 +6,9 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Changed
+- **Index visibility:** exclude Python virtual environments (detected by
+  `pyvenv.cfg`) and Git-ignored files while retaining tracked files; document
+  that Git-based listing does not recurse into nested repositories or submodules.
 - Rust methods from different specializations of the same trait now have
   distinct IDs. Existing indexes rebuild once on the next index or watch run.
 

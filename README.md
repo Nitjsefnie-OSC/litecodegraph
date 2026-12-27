@@ -209,6 +209,17 @@ If your import names don't match your filesystem layout (monorepos,
 `src/` layouts), an import-prefix remap fixes resolution — see
 [docs/how-it-works.md](docs/how-it-works.md#import-prefix-remapping).
 
+### Git visibility and repository boundaries
+
+When Git is available, indexing uses git ls-files to include tracked files
+and non-ignored untracked files. Git submodules are represented by their
+gitlink entry, and nested Git repositories are separate repository
+boundaries: **their internal source files are not recursively indexed** by
+the parent project Git-based file listing. This is intentional current
+behavior, not a claim that those files contain no code. Indexing outside a
+Git repository, or when Git cannot be run, falls back to the filesystem walk;
+that fallback does not apply Git ignore or nested-repository boundaries.
+
 ## Docs
 
 - [How it works](docs/how-it-works.md) — DB binding, qualified IDs,
