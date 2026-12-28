@@ -6,6 +6,8 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Changed
+- Rust bare calls through wildcard imports now resolve to a unique local
+  function. Competing targets stay unresolved. Existing indexes rebuild once.
 - **Index visibility:** exclude Python virtual environments (detected by
   `pyvenv.cfg`) and Git-ignored files while retaining tracked files; document
   that Git-based listing does not recurse into nested repositories or submodules.
