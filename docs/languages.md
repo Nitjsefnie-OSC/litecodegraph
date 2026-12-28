@@ -110,7 +110,8 @@ variable, not its value at creation).
 
 **Indexed:** functions, classes, methods, relative imports (including
 aliases — `import {original as alias}` edges to the original exported
-symbol), TSX (`.tsx` files are parsed with the TSX grammar).
+symbol), JSX and TSX. The JavaScript grammar parses `.js`, `.jsx`,
+`.mjs` and `.cjs`; `.ts` and `.tsx` use their TypeScript grammars.
 
 **Unresolved (no resolved edge):** bare/external imports (`react`,
 `@org/pkg`, including namespace imports) are recorded in
@@ -161,7 +162,9 @@ escape through its local binding; class property exports after
 replacement, nested member chains and named constructor calls are not
 handled. CommonJS call inference requires regular caller and target files.
 In-root source symlinks still contribute symbols and existing ES exports.
-The nearest `package.json` inside the project must be a readable regular
+A regular `.cjs` file is CommonJS and a `.mjs` file is ESM, regardless
+of the nearest package manifest. For the other indexed JS/TS extensions,
+the nearest `package.json` inside the project must be a readable regular
 file with a missing or `"commonjs"` type; an absent manifest defaults to
 CommonJS. A `"module"` type, unknown type, malformed or unreadable
 manifest, directory or manifest symlink blocks the new edges. Index and
@@ -206,8 +209,8 @@ merged value export of the same name still resolves) all
 make a call through the name `missing_symbol` (call-site
 spelling as the raw target, so it never promotes if a
 same-named value symbol appears), never an edge to the
-denoted symbol. The same type-only syntax in a `.js` file
-is treated as TypeScript (a `.js` file that does not parse
+denoted symbol. The same type-only syntax in a `.js` or `.jsx` file
+is treated as TypeScript (a file that does not parse
 as plain JavaScript but parses as TS/TSX is parsed that
 way, JSX included), so it binds no value there either;
 the value half of a mixed `import {type X, calc}` /
@@ -221,13 +224,12 @@ escaping the project root (`../x.js` from a root file) is
 `missing_module`, never clamped to a same-named root file,
 and a parameter/block binding shadowing an imported name
 is `unknown_receiver`, never an edge to the import.
-Extensionless specifiers (`"./widget"`) enumerate the eligible indexed files (`widget.js`/`.ts`/`.tsx`,
+Extensionless specifiers (`"./widget"`) enumerate the eligible indexed files (`widget.js`/`.jsx`/`.mjs`/`.cjs`/`.ts`/`.tsx`,
 `widget/index.*`): exactly one resolves, several is
 `ambiguous_symbol`, none is `missing_module` — no
 Node/bundler/TypeScript precedence is emulated, an explicit
 extension is exact (a `"./widget.js"` specifier does not fall
-back to `widget.ts`), and `.jsx`/`.mjs`/`.cjs` files are not
-indexed so they are never candidates. Limits: a named import
+back to `widget.ts`), and `.mts`/`.cts` files remain unindexed. Limits: a named import
 of a symbol that exists in the target file but is not exported
 still resolves by name (CommonJS interop has no ESM export
 table to check), a default export of a non-addressable
@@ -464,4 +466,4 @@ not affect the capture and does not invalidate it).
 See [how-it-works.md](how-it-works.md#qualified-symbol-ids) for how
 bare, qualified, and full-ID lookups behave, including ambiguity.
 
-> Indexed extensions: `.py`, `.js`, `.ts`, `.tsx`, `.go`, `.rs`. Other extensions (`.jsx`, `.mjs`, `.cjs`, …) are currently skipped.
+> Indexed extensions: `.py`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.go`, `.rs`. Other extensions (`.mts`, `.cts`, …) are currently skipped.
