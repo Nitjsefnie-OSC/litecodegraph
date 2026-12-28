@@ -196,6 +196,37 @@ Add to `.vscode/mcp.json` in your workspace:
 }
 ```
 
+### Zed
+
+Add a `codegraph` entry to Zed's user `settings.json` (open it
+from the Command Palette with `zed: open settings file`), under
+`context_servers`:
+
+```json
+{
+  "context_servers": {
+    "codegraph": {
+      "command": "python",
+      "args": ["-m", "litecodegraph.mcp"]
+    }
+  }
+}
+```
+
+Zed uses `context_servers` for MCP servers; local servers are
+configured with a `command` string and a separate `args` array.
+If `litecodegraph` is installed in a virtualenv or with pipx, set
+`command` to that environment's Python executable instead of
+`python` (see the `Which python?` note above).
+
+To check the connection, open Settings → AI → MCP Servers in Zed.
+The indicator next to `codegraph` should be green and report
+`Server is active`.
+
+See the [official Zed MCP documentation](https://zed.dev/docs/ai/mcp)
+and [Zed settings reference](https://zed.dev/docs/reference/all-settings)
+for the current configuration format.
+
 ### Generic stdio / Freehand
 
 Any MCP client that launches a stdio server can run
