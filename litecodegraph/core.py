@@ -34,6 +34,17 @@ import tree_sitter_go
 import tree_sitter_rust
 
 # ── Language registry ───────────────────────────────────────────────────────────
+JAVASCRIPT_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs")
+TYPESCRIPT_EXTENSIONS = (".ts", ".tsx")
+JS_EXTENSIONS = JAVASCRIPT_EXTENSIONS + TYPESCRIPT_EXTENSIONS
+LANGUAGE_BY_EXTENSION = {
+    ".py": "python",
+    **dict.fromkeys(JAVASCRIPT_EXTENSIONS, "javascript"),
+    **dict.fromkeys(TYPESCRIPT_EXTENSIONS, "typescript"),
+    ".go": "go", ".rs": "rust",
+}
+SUPPORTED_EXTENSIONS = frozenset(LANGUAGE_BY_EXTENSION)
+
 def _make_langs() -> dict[str, tree_sitter.Language]:
     langs: dict[str, tree_sitter.Language] = {
         ".py":  tree_sitter.Language(tree_sitter_python.language()),
@@ -41,6 +52,7 @@ def _make_langs() -> dict[str, tree_sitter.Language]:
         ".go":  tree_sitter.Language(tree_sitter_go.language()),
         ".rs":  tree_sitter.Language(tree_sitter_rust.language()),
     }
+    langs.update(dict.fromkeys(JAVASCRIPT_EXTENSIONS, langs[".js"]))
     try:
         langs[".ts"]   = tree_sitter.Language(tree_sitter_typescript.language_typescript())
         langs[".tsx"]  = tree_sitter.Language(tree_sitter_typescript.language_tsx())
@@ -60,7 +72,7 @@ def get_parser(ext: str) -> Optional[tree_sitter.Parser]:
     return tree_sitter.Parser(lang) if lang else None
 
 def _parse_js_ts(src: bytes, ext: str) -> Optional[Any]:
-    """Parse JS/TS source, treating TS syntax in a `.js` file
+    """Parse JS/TS source, treating TS syntax in a `.js` or `.jsx` file
     as TypeScript.
 
     A `.js` file that parses cleanly with the JavaScript
@@ -85,7 +97,7 @@ def _parse_js_ts(src: bytes, ext: str) -> Optional[Any]:
     if not parser:
         return None
     tree = parser.parse(src)
-    if ext != ".js" or not tree.root_node.has_error:
+    if ext not in (".js", ".jsx") or not tree.root_node.has_error:
         return tree
 
     def recovered(node: Any, parent: Any, prev: Any) -> bool:
@@ -145,11 +157,7 @@ def _parse_js_ts(src: bytes, ext: str) -> Optional[Any]:
 
 def detect_language(filename: str) -> Optional[str]:
     ext = Path(filename).suffix.lower()
-    lang_map = {
-        ".py": "python", ".js": "javascript", ".ts": "typescript",
-        ".tsx": "typescript", ".go": "go", ".rs": "rust",
-    }
-    return lang_map.get(ext)
+    return LANGUAGE_BY_EXTENSION.get(ext)
 
 # ── DB schema (with FTS5) ──────────────────────────────────────────────────────
 # Graph integrity (v0.6 surgical staging): `edges` holds only
@@ -260,7 +268,7 @@ ID_VERSION = "5"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "4"
+RESOLVER_VERSION = "5"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -288,7 +296,7 @@ UNRESOLVED_PREFIX = "__unresolved__::"
 # decided the target is outside the project, not unique, not
 # established, or not decidable from the available config.
 _PROMOTABLE_REASONS = ("missing_module", "missing_symbol")
-_CANDIDATE_EXTENSIONS = (".py", ".js", ".ts", ".tsx", ".go", ".rs")
+_CANDIDATE_EXTENSIONS = tuple(LANGUAGE_BY_EXTENSION)
 
 
 def _is_candidate_id(raw: str) -> bool:
@@ -2794,7 +2802,6 @@ def extract_python(code: str, rel_path: str,
     return symbols, edges
 
 
-JS_EXTENSIONS = (".js", ".ts", ".tsx")
 # The export resolver can follow this marker through export * without
 # treating it as a dotted member name or changing ES import resolution.
 _JS_REQUIRE_OVERRIDE = "\x00require-override"
@@ -2811,7 +2818,7 @@ def _js_specifier_base(import_src: str,
     escaping the project root keeps its leading ../ segments
     in the base, so no indexed candidate matches and it is
     missing_module — never clamped to a same-named root file.
-    An explicit .js/.ts/.tsx specifier names exactly one
+    An explicit indexed JS/TS extension names exactly one
     file; anything else is an extensionless base whose
     eligible candidates are enumerated by
     _js_candidate_files() against the indexed file set.  One
@@ -2860,8 +2867,7 @@ def _js_candidate_files(base: str, explicit: bool) -> list:
     Resolution requires exactly one eligible (indexed)
     candidate; several is ambiguous_symbol, none is
     missing_module.  No bundler/Node/TypeScript precedence is
-    emulated beyond that, and .jsx/.mjs/.cjs files are not
-    indexed, so they are never candidates.
+    emulated beyond that.
     """
     if explicit:
         return [base]
@@ -2913,7 +2919,7 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # Grammar by file extension: .tsx needs the TSX grammar or JSX
     # silently eats symbols; lang alone cannot distinguish .ts/.tsx.
     ext = Path(rel_path).suffix.lower()
-    if ext not in (".js", ".ts", ".tsx"):
+    if ext not in JS_EXTENSIONS:
         ext = ".ts" if lang == "typescript" else ".js"
     src = code.encode("utf-8")
     tree = _parse_js_ts(src, ext)
@@ -10583,6 +10589,11 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         # cannot establish a CommonJS wrapper.
         if source_links and Path(target_file).as_posix() in source_links:
             return False
+        suffix = Path(target_file).suffix.lower()
+        if suffix == ".cjs":
+            return True
+        if suffix == ".mjs":
+            return False
         directory = Path(target_file).parent
         for parent in (directory, *directory.parents):
             key = parent.as_posix()
@@ -11472,7 +11483,6 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # complete=False, with Go cross-package references unresolved rather
     # than suffix-guessed (see resolve_go_edges).
     _go_mod_text, _go_mod_failed = _read_go_mod(project_dir)
-    supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
     # Files that could not be read/stat'd this run.  Their previously
     # indexed rows are preserved (never purged on a failed read) and
     # they are surfaced in result["failed"] / result["complete"].
@@ -11514,7 +11524,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
                  in git_dirs)
         ]
         for f in files:
-            if Path(f).suffix.lower() in supported_exts:
+            if Path(f).suffix.lower() in SUPPORTED_EXTENSIONS:
                 full = os.path.join(root, f)
                 rel = Path(full).relative_to(root_resolved).as_posix()
                 if git_files is not None and rel not in git_files:
@@ -14545,7 +14555,6 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     project_dir = str(Path(project_dir).expanduser().resolve())
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
 
-    supported = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
     config_files = {"go.mod", ".litecodegraph.json"}
 
     root_resolved = Path(project_dir).resolve()
@@ -14581,7 +14590,7 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
                 if (git_files is not None and rel not in git_files
                         and rel not in config_files and f != ".gitignore"):
                     continue
-                if (Path(f).suffix.lower() not in supported
+                if (Path(f).suffix.lower() not in SUPPORTED_EXTENSIONS
                         and rel not in config_files and f != ".gitignore"):
                     continue
                 if not _within_root(root_resolved, Path(full)):
