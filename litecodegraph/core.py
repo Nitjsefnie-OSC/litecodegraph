@@ -260,7 +260,7 @@ ID_VERSION = "5"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "3"
+RESOLVER_VERSION = "4"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -7280,10 +7280,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
         """Walk a use tree: nested lists, aliases, self, wildcards.
 
         `use crate::helper::{square, cube as cb}` records square and
-        cb (original cube) against helper.rs.  A wildcard
-        (`use helper::*`) binds names this file cannot enumerate, so
-        it is explicitly unresolved: nothing is recorded and calls
-        through it get no edge.
+        cb (original cube) against helper.rs. Wildcards are handled
+        separately by parse_use_bindings at the call site.
         """
         if node.type == "identifier":
             name = node_text(src, node)
@@ -7329,8 +7327,6 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             for child in node.children:
                 if child.type not in ("{", "}", ","):
                     record_use(child, prefix)
-        elif node.type == "use_wildcard":
-            pass  # explicitly unresolved (see docstring)
 
     def path_segments(text: str) -> list:
         """'foo::Bar<T>' -> ['foo', 'Bar']; 'Bar' -> ['Bar']."""
@@ -8004,12 +8000,24 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     out.extend(parse_use_bindings(c, prefix))
             return out
         if node.type == "use_wildcard":
-            return [(None, list(prefix), True)]
+            path = list(prefix)
+            for child in node.named_children:
+                path.extend(flatten_scoped(child))
+            return [(None, path, True)]
         return []
+
+    def glob_source(path: list) -> tuple:
+        if path and path[0] in ("std", "core", "alloc"):
+            return (), "external"
+        if path and path[0] in ("crate", "self", "super"):
+            return module_candidates(path), None
+        if path and path[0] in declared_mods:
+            return module_candidates(["self"] + path), None
+        return (), "missing_module"
 
     def scan_block_bindings(stmts: list, outer_types: dict,
                             outer_values: dict,
-                            outer_wildcard: bool) -> tuple:
+                            outer_wildcard: tuple) -> tuple:
         """Type-namespace bindings declared directly in a block.
 
         Rust has separate type, value, and macro namespaces: a
@@ -8065,7 +8073,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 for local, full, is_wild in parse_use_bindings(
                         stmt):
                     if is_wild:
-                        wildcard = True
+                        wildcard += (glob_source(full),)
                     elif local is not None:
                         types[local] = ("use", full, None)
                         values[local] = (full, None)
@@ -8308,7 +8316,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                    ancestors: tuple = (),
                    type_bindings: Optional[dict] = None,
                    value_use_bindings: Optional[dict] = None,
-                   wildcard_use: bool = False,
+                   wildcard_use: tuple = (),
                    self_state: Optional[dict] = None) -> None:
         nonlocal src
         if local_types is None:
@@ -8569,6 +8577,9 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 elif callee in external_names:
                     callee_ids = [_unresolved_target(
                         callee, "external")]
+                elif wildcard_use and callee not in local_bound:
+                    callee_ids = ["__rust_glob__::" + json.dumps(
+                        [callee, wildcard_use], separators=(",", ":"))]
             elif func_node and func_node.type == "field_expression":
                 # obj.method() / self.method()
                 p_node = func_node.child_by_field_name("field")
@@ -8763,7 +8774,8 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             (child_types_bindings, child_values,
              child_wildcard) = scan_block_bindings(
                 node.children, type_bindings,
-                value_use_bindings, wildcard_use)
+                value_use_bindings,
+                wildcard_use if node.type == "block" else ())
         scoped = scoped_names(node)
         if scoped is None:
             for child in node.children:
@@ -8856,11 +8868,12 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
 
     # A top-level glob import could bind an otherwise unknown
     # scoped head (explicit heads take precedence).
-    _root_wildcard = any(
-        is_wild
+    _root_wildcard = tuple(
+        glob_source(full)
         for child in tree.root_node.children
         if child.type == "use_declaration"
-        for _local, _full, is_wild in parse_use_bindings(child))
+        for _local, full, is_wild in parse_use_bindings(child)
+        if is_wild)
     find_calls(tree.root_node, wildcard_use=_root_wildcard)
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
@@ -9674,7 +9687,8 @@ def resolve_go_edges(edges: list, symbols_set: set,
 
 
 def resolve_rust_edges(edges: list, symbols_set: set,
-                       project_dir: Optional[str] = None) -> tuple[list, int]:
+                       project_dir: Optional[str] = None,
+                       functions: Optional[set] = None) -> tuple[list, int]:
     """Resolve Rust candidate edges against the whole project.
 
     extract_rust emits the plausible candidates for a scoped or
@@ -9793,6 +9807,28 @@ def resolve_rust_edges(edges: list, symbols_set: set,
             kept.append((frm, to, kind) + rest)
             continue
         caller_file = frm.partition("::")[0]
+        if to.startswith("__rust_glob__::"):
+            name, sources = json.loads(to[len("__rust_glob__::"):])
+            matches = set()
+            unknown = set()
+            for files, reason in sources:
+                if reason or not indexed_rs.intersection(files):
+                    unknown.add(reason or "missing_module")
+                    continue
+                for file in files:
+                    target = f"{file}::{name}"
+                    if target in (functions if functions is not None else symbols_set):
+                        matches.add(target)
+            if len(matches) == 1 and not unknown:
+                target = matches.pop()
+            else:
+                if matches or len(unknown) > 1:
+                    reason = "ambiguous_symbol"
+                else:
+                    reason = next(iter(unknown), "missing_symbol")
+                target = _unresolved_target(name, reason)
+            kept.append((frm, target, kind) + rest)
+            continue
         if frm.startswith("__rust__::"):
             # Implements placeholder: candidate type IDs in frm,
             # candidate trait IDs in to (see extract_rust).
@@ -11178,6 +11214,10 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
         needs_membership = False
         for frm, to, _kind in edges:
             targets = [to]
+            if to.startswith("__rust_glob__::"):
+                # Adding a second definition can invalidate a unique edge.
+                _, sources = json.loads(to[len("__rust_glob__::"):])
+                targets = [file for files, _ in sources for file in files]
             if to.startswith("__rust__::"):
                 try:
                     parsed = json.loads(to[len("__rust__::"):])
@@ -11749,11 +11789,16 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         all_edges, symbols_set, project_dir,
         go_mod_text=(_GO_MOD_UNREADABLE if _go_mod_failed
                      else _go_mod_text))
-    # Rust candidate placeholders -> first existing candidate
-    # (external crates/macros unresolved, never phantom; several
-    # existing candidates dedupe to the prioritised one).
+    # Globs need function kinds, including those in unchanged files.
+    # Ordinary Rust paths still use the first existing candidate.
+    rust_functions = None
+    if any(e[1].startswith("__rust_glob__::") for e in all_edges):
+        rust_functions = {s[0] for s in all_symbols
+                          if s[2] == "function" and s[3].endswith(".rs")}
+        rust_functions.update(r[0] for r in cur.execute(
+            "SELECT id FROM symbols WHERE kind='function' AND file LIKE '%.rs'"))
     all_edges, rust_edges_dropped = resolve_rust_edges(
-        all_edges, symbols_set, project_dir)
+        all_edges, symbols_set, project_dir, rust_functions)
     # JS import placeholders -> candidate IDs via the target
     # files' export tables (default/extensionless/re-export),
     # then member placeholders -> candidate IDs with wrong-kind

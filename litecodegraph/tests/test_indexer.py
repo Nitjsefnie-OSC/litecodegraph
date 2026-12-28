@@ -1454,9 +1454,84 @@ def test_rust_nested_use_tree_produces_edges(tmp_path):
                    for _, t in edges), edges
 
 
+def test_rust_glob_calls_are_scoped_and_require_one_target(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": "pub fn square() {}\npub fn cube() {}\n",
+        "other/mod.rs": "pub fn square() {}\n",
+        "main.rs": (
+            "mod helper; mod other;\n"
+            "use crate::helper::*;\n"
+            "fn unique() { square(); }\n"
+            "fn conflict() { use crate::{other::*}; square(); cube(); }\n"
+            "fn explicit() { use crate::other::square; square(); }\n"
+            "fn shadow(square: fn()) { square(); }\n"
+            "fn local() { let square = || {}; square(); }\n"),
+    })
+    edges, _ = _edges_and_ids(conn)
+    unresolved = set(conn.execute(
+        "SELECT from_id, raw_target, reason FROM unresolved_edges"))
+    conn.close()
+    assert ("main.rs::unique", "helper.rs::square") in edges
+    assert ("main.rs::conflict", "helper.rs::cube") in edges
+    assert ("main.rs::explicit", "other/mod.rs::square") in edges
+    assert ("main.rs::conflict", "square", "ambiguous_symbol") in unresolved
+    assert not any(src in {"main.rs::shadow", "main.rs::local"} or
+                   (src == "main.rs::conflict" and dst.endswith("::square"))
+                   for src, dst in edges)
+    assert ("main.rs::explicit", "helper.rs::square") not in edges
+
+
+def test_rust_glob_does_not_cross_module_or_guess_past_external(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "helper.rs": "pub fn run() {}",
+        "main.rs": (
+            "use crate::helper::*;\n"
+            "mod inner { fn nested() { run(); } }\n"
+            "fn mixed() { use outside::*; run(); }\n"),
+    })
+    assert not any(dst == "helper.rs::run" for _, dst in _edges_and_ids(conn)[0])
+    assert conn.execute(
+        "SELECT reason FROM unresolved_edges WHERE from_id='main.rs::mixed'"
+    ).fetchone()[0] == "ambiguous_symbol"
+    conn.close()
+
+
+@pytest.mark.parametrize("path,reason", [
+    ("std::io", "external"), ("outside", "missing_module"),
+])
+def test_rust_external_glob_does_not_guess_from_local_file(tmp_path, path, reason):
+    _, _, conn = _index_files(tmp_path, {
+        "outside.rs": "pub fn read() {}\n",
+        "main.rs": f"use {path}::*;\nfn main() {{ read(); }}\n",
+    })
+    edges, _ = _edges_and_ids(conn)
+    assert not any(src == "main.rs::main" for src, _ in edges)
+    assert conn.execute(
+        "SELECT reason FROM unresolved_edges WHERE raw_target='read'"
+    ).fetchone()[0] == reason
+    conn.close()
+
+
+def test_rust_glob_rechecks_other_modules_when_a_function_appears(tmp_path):
+    proj, db, conn = _index_files(tmp_path, {
+        "main.rs": "use crate::a::*; use crate::b::*; fn main() { run(); }",
+        "a.rs": "pub fn run() {}",
+        "b.rs": "pub fn other() {}",
+    })
+    assert ("main.rs::main", "a.rs::run") in _edges_and_ids(conn)[0]
+    conn.close()
+    (proj / "b.rs").write_text("pub fn other() {}\npub fn run() {}")
+    index_project(str(proj), db)
+    conn = connect(db)
+    assert not any(src == "main.rs::main" for src, _ in _edges_and_ids(conn)[0])
+    assert conn.execute(
+        "SELECT reason FROM unresolved_edges WHERE raw_target='run'"
+    ).fetchone()[0] == "ambiguous_symbol"
+    conn.close()
+
+
 def test_rust_wildcard_use_is_unresolved(tmp_path):
-    """use helper::* binds names one file cannot enumerate: square()
-    through it gets no edge."""
+    """A bare path without a mod declaration could be an external crate."""
     _, _, conn = _index_files(tmp_path, {
         "helper.rs": "pub fn square(n: i32) -> i32 { n * n }\n",
         "main.rs": "use helper::*;\nfn main() { square(1); }\n",

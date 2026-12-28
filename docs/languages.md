@@ -397,8 +397,15 @@ cross-module calls with file-as-module `self::`/`super::` semantics
 (`main.rs`/`lib.rs` root, `mod.rs`, `helper.rs` submodules in
 `helper/`), and local/imported macro invocations.
 
-**Unresolved (no resolved edge):** wildcard `use` is unresolved,
-and external crates/macros produce no resolved edge and never fall
+For `use crate::helper::*;`, a bare `square()` resolves if exactly one
+imported module defines that top-level function. Local bindings and
+explicit imports take precedence. A block's imports stay in that block.
+Bare module paths need a local `mod` declaration. This lookup does not
+check visibility or follow re-exports.
+
+**Unresolved (no resolved edge):** competing glob targets, including a
+local match alongside an unknown module, give `ambiguous_symbol`.
+External crates/macros produce no resolved edge and never fall
 back to a same-named local/imported callee. `std`/`core`/`alloc`
 paths and names imported from them are recorded `external`;
 other candidate references with no existing target are recorded

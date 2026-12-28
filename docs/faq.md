@@ -40,7 +40,7 @@ by reason and `codegraph export --format json` lists them — never
 as an edge and never guessed by unique name. Common unresolved
 cases, by language, are listed in [languages.md](languages.md) —
 e.g. Python dynamic dispatch, JS/TS bare/external imports
-(`react`), Go external packages, Rust wildcard `use` and external
+(`react`), Go external packages, competing Rust globs and external
 crates. Absence of an edge is not proof that a call does not
 exist, and presence of an edge is a strong hint, not a proof:
 resolution is still ◐ Partial, so an edge can be a
