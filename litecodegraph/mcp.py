@@ -22,7 +22,6 @@ Or via Freehand config:
 
 import json
 import sys
-import os
 
 from litecodegraph import __version__
 from litecodegraph.core import (

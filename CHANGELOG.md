@@ -21,6 +21,11 @@ All notable changes to litecodegraph. Format follows
 - Python package imports resolve calls through a unique submodule or package
   symbol. Competing bindings remain unresolved.
 
+### Removed
+- Removed dead code with no behavior change: a duplicate `id_index` in the
+  GraphML export, a local `time` import in `watch_project`, and unused
+  imports (`sys` in `core.py`, `os` in `mcp.py`).
+
 ## 0.6.1 — 2026-12-27
 
 ### Fixed

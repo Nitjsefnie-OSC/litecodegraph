@@ -9,7 +9,6 @@ options and see the CLI reference in README.md for examples.
 from __future__ import annotations
 
 import ast
-import sys
 import os
 import json
 import math
@@ -14495,7 +14494,6 @@ def export_graph(db_path: Optional[str] = None, fmt: str = "json") -> str:
             '  <key id="ekind" for="edge" attr.name="kind" attr.type="string"/>',
             '  <graph id="litecodegraph" edgedefault="directed">',
         ]
-        id_index = {s['id']: i for i, s in enumerate(symbols)}
         for i, s in enumerate(symbols):
             lines.append(
                 f'    <node id="n{i}">'
@@ -14541,7 +14539,6 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("interval must be finite and greater than 0 seconds")
 
-    import time as _time
     project_dir = str(Path(project_dir).expanduser().resolve())
     db_path = default_db_path(project_dir) if db_path is None else os.path.expanduser(db_path)
 
@@ -14614,7 +14611,7 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     reindexes = 0
     try:
         while True:
-            _time.sleep(interval)
+            time.sleep(interval)
             current = snapshot()
             changed = (
                 [p for p, m in current.items() if baseline.get(p) != m]
