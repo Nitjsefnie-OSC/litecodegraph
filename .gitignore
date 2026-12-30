@@ -11,3 +11,4 @@ htmlcov/
 .pytest_cache/
 *.db-journal
 *.db-wal
+*.db.lock

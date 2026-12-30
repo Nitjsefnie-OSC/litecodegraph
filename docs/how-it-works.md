@@ -332,6 +332,22 @@ that keeps the DB fresh as you edit; add `--once` for a single check
 (CI-friendly), `--interval N` to change the poll period (default
 2 seconds), or `--quiet` for scripting.
 
+Concurrency: index runs against the same DB are serialized with an OS
+advisory lock on a sidecar file, `<db>.lock` (canonical DB path, so
+symlinked aliases share one lock; different DBs index in parallel).
+A second run — a manual `index` racing `watch`, two MCP servers, a
+force rebuild racing an incremental run — waits up to 30 seconds for
+the holder, then fails with an error naming the holder pid (when
+readable) and the lock file, without touching the DB; `watch` instead
+warns and retries on its next poll without absorbing the change into
+its baseline. The lock is held by the OS, not by the file's existence:
+the sidecar is never deleted (do not delete it yourself), a crashed
+holder's lock is released by the kernel, and leftover holder metadata
+in the file is ignored — there is no stale-lock state to clean up.
+Queries never take or create the lock and stay read-only while an
+index runs. SQLite connections also set a 5-second `busy_timeout` as a
+backstop; the journal mode is unchanged (no WAL).
+
 ## Import-prefix remapping
 
 When a project's *import names* don't match its *filesystem layout* (a

@@ -27,6 +27,12 @@ All notable changes to litecodegraph. Format follows
   treated as incomplete.
 
 ### Fixed
+- Concurrent index runs on the same DB are now serialized by an OS advisory
+  lockfile (`<db>.lock`, never deleted; a crashed holder's lock is released
+  by the kernel). A second run waits up to 30 seconds, then fails naming the
+  holder pid and lock file without touching the DB; `watch` warns and
+  retries on its next poll. Queries stay lock-free and read-only, and SQLite
+  connections set a 5-second `busy_timeout` (journal mode unchanged).
 - Python package imports resolve calls through a unique submodule or package
   symbol. Competing bindings remain unresolved.
 
