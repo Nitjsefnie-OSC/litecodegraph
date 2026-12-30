@@ -154,7 +154,8 @@ def test_query_search_fts(db):
     conn, _ = db
     result = json.loads(query_search(conn, "compress", as_json=True))
     assert any(row["id"] == "lib/utils.py::compress"
-               and row["name"] == "compress" for row in result), result
+               and row["name"] == "compress"
+               for row in result["results"]), result
 
 
 def test_query_stats(db):
@@ -2061,7 +2062,8 @@ def test_readme_hero_quickstart_sequence(tmp_path, monkeypatch, capsys):
     show = run("show", "run_pipeline")
     assert "def run_pipeline" in show, show
     search = json.loads(run("search", "compress", "--json"))
-    assert any(row["name"] == "compress" for row in search), search
+    assert any(row["name"] == "compress"
+               for row in search["results"]), search
 
 
 def test_example_quickstart_runs(capsys):
@@ -2268,10 +2270,8 @@ def test_docs_do_not_promise_what_readme_qualified():
     assert "explicit `--db`" in how and "trusted as the" in how
     assert "only pass `--db` for a DB you trust" in how
     assert "Only pass `--db` for a DB you trust" in faq
-    # N05: search --json is the named exception (bare list on
-    # stdout, warning on stderr), not silently partial.
-    assert "`search --json`" in faq and "bare list" in faq
-    assert "stderr" in faq
+    # N05: search JSON carries completeness like callers/blast.
+    assert "`callers`/`blast`/`search` JSON carries `index_complete" in faq
 
 
 def test_binding_checked_crafted_db_root_cannot_redirect_source_reads(
@@ -2663,11 +2663,9 @@ def test_explicit_db_crafted_root_is_trusted_subject_to_hash_gate(
 def test_incompleteness_surfaced_in_callers_blast_and_search(
         tmp_path, monkeypatch, capsys):
     """N05: callers/blast/search must not silently answer from a
-    partial graph.  callers/blast JSON gains additive
+    partial graph.  Their JSON carries
     index_complete/index_failed; text renderings (CLI text and
-    MCP, which returns the same text) carry a warning line;
-    search --json stdout stays a bare list for compatibility, so
-    its warning goes to stderr."""
+    MCP, which returns the same text) carry a warning line."""
     import sys
     import litecodegraph.mcp as mcp
     from litecodegraph.cli import main as cli_main
@@ -2707,18 +2705,19 @@ def test_incompleteness_surfaced_in_callers_blast_and_search(
     assert "index is incomplete" in query_search(conn, "mod.alpha")
     assert "index is incomplete" in query_search(conn, "zzzz")
     search_json = json.loads(query_search(conn, "alpha", as_json=True))
-    assert isinstance(search_json, list), search_json
-    assert any(row["name"] == "alpha" for row in search_json)
+    assert search_json["index_complete"] is False, search_json
+    assert search_json["index_failed"] == ["mod.py"], search_json
+    assert any(row["name"] == "alpha" for row in search_json["results"])
     conn.close()
 
-    # CLI search --json: bare list on stdout, warning on stderr.
+    # CLI search --json: completeness rides in the payload.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", [
         "codegraph", "search", "alpha", "--db", db, "--json"])
     cli_main()
     captured = capsys.readouterr()
-    assert isinstance(json.loads(captured.out), list), captured.out
-    assert "index is incomplete" in captured.err, captured.err
+    assert json.loads(captured.out)["index_complete"] is False, captured.out
+    assert captured.err == "", captured.err
 
     # MCP search/callers/blast return the text rendering, warning
     # included, and still answer (not isError).

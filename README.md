@@ -117,7 +117,7 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 codegraph index <dir> [--db PATH] [--force] [--json] [--import-map FILE]
 codegraph callers <symbol> [--limit N] [--db PATH] [--json]
 codegraph blast <target> [--hops N] [--limit N] [--db PATH] [--json]   # hops N >= 1, default 2
-codegraph search <query> [--db PATH] [--json]
+codegraph search <query> [--limit N] [--db PATH] [--json]
 codegraph show <symbol> [--db PATH] [--json] [--max-chars N] [--limit N] [--max-source-lines N] [--no-source] [--cursor C]
 codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--max-symbols N] [--max-roots N] [--source none|root] [--max-source-lines N] [--cursor C] [--db PATH] [--json | --format mermaid]
 codegraph stats [--db PATH] [--json]
@@ -164,7 +164,9 @@ at least 1, no maximum; shown items are the lexicographically first
 full IDs): JSON always reports exact `total`/`truncated` (plus
 per-candidate totals and blast `hop_totals`; the callers top-level
 `total` sums over candidates), and text adds a `(+ N more)` line —
-a capped list is never silently partial. Error results (missing or
+a capped list is never silently partial. `search` follows the same
+contract with one flat list, 30 symbols by default; `search --json` is an
+object whose `results` holds the symbols. Error results (missing or
 ambiguous target) carry no list and keep their existing payload. How DB binding and qualified IDs work:
 [docs/how-it-works.md](docs/how-it-works.md).
 
@@ -209,9 +211,8 @@ transitively, aiming to match a force index; that equivalence is a
 design goal with known gaps, so `--force` remains the from-scratch
 rebuild when in doubt. An index that could not read some files is
 reported incomplete (nonzero CLI exit, persisted in the DB, and
-surfaced by later queries — `stats`/`show`/`callers`/`blast`
-JSON fields and warning lines in text/MCP output; `search
---json` keeps its bare-list stdout and warns on stderr) rather
+surfaced by later queries — `stats`/`show`/`callers`/`blast`/`search`
+JSON fields and warning lines in text/MCP output) rather
 than silently partial. `codegraph watch` keeps the DB fresh by
 polling (no external deps), and `codegraph diff before.db
 after.db` summarises two indexes — counts and capped samples of new/removed symbols and

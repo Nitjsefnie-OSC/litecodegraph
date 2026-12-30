@@ -6,6 +6,14 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Changed
+- **Breaking:** `search --json` prints an object instead of a bare list:
+  `query`, `results` (the same rows as before), exact `total`, `truncated`,
+  and `index_complete`/`index_failed`. Read `results` where a script read the
+  list. The completeness warning on stderr is gone, since the payload carries it.
+- `search` output is capped at 30 symbols by default for every kind of query
+  (`--limit` CLI, `limit` MCP, at least 1, no maximum). Qualified-name lookups
+  had no cap, full-text and substring matches stopped at 30 without saying so.
+  Text adds a `(+ N more)` line.
 - Re-indexing an unchanged project is now a no-op short-circuit: every file
   is hash-verified (mtime/size are never trusted alone, and a touched but
   identical file is unchanged), and when the stored markers are exactly
