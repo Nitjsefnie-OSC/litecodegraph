@@ -1252,6 +1252,15 @@ def load_import_map(path: Optional[str],
         data = json.load(f)
     if isinstance(data, dict) and "import_map" in data:
         data = data["import_map"]
+    # A truthy non-object (a list/string/number config, or an
+    # import_map of the wrong shape) is a config error, never
+    # an AttributeError traceback from .items().  Falsy values
+    # ([], null, {"import_map": null}, ...) keep the historical
+    # "no remapping" meaning.  The content is never echoed.
+    if data and not isinstance(data, dict):
+        raise ValueError(
+            "invalid import map: expected object, got "
+            + type(data).__name__)
     # normalize: ensure values are strings
     return {str(k): str(v) for k, v in (data or {}).items()}
 
@@ -12393,6 +12402,13 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     _INDEX_LOCK_TIMEOUT_S, then raises IndexLockTimeout without
     touching the DB.
     """
+    # force is a boolean, never truthiness: force="false" (a
+    # stringly-typed MCP/JSON caller) must not trigger a rebuild.
+    # _check_bool is defined with the structured validators
+    # below; the name resolves at call time.
+    problem = _check_bool("force", force)
+    if problem:
+        raise ValueError(problem)
     # Validate the project before creating anything (DB parent, lock
     # file): a typo'd path must leave no trace and hold no lock.
     if not os.path.exists(os.path.expanduser(project_dir)):
@@ -12880,7 +12896,19 @@ def _validate_limit(limit: int) -> None:
         raise ValueError("limit must be an integer of at least 1")
 
 
+def _require_text(name: str, value: Any) -> None:
+    """Legacy query text gate: the same _check_text contract
+    show/explore apply (non-empty string, at most 2048 chars,
+    no lone surrogates), raised as ValueError.  _check_text is
+    defined with the structured validators below; the name
+    resolves at call time."""
+    problem = _check_text(name, value)
+    if problem:
+        raise ValueError(problem)
+
+
 def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
+    _require_text("query", query)
     # Completeness: the text rendering (CLI text and MCP) carries
     # a warning line for a partial/unknown index.  The JSON
     # rendering stays a bare list of symbol rows for compatibility
@@ -12917,11 +12945,18 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
     except sqlite3.OperationalError:
         results = []
     if not results:
+        # LIKE fallback: the query is literal text, never a
+        # pattern — %, _ and \ must not widen the match
+        # (search "_" finds names with an underscore, not
+        # every symbol).  Same escaping idiom as
+        # _question_candidates.
+        like = "%" + query.replace("\\", "\\\\") \
+            .replace("%", "\\%").replace("_", "\\_") + "%"
         cur.execute("""
             SELECT kind, name, file, line_start, line_end, id FROM symbols
-            WHERE name LIKE ? AND kind != 'file'
+            WHERE name LIKE ? ESCAPE '\\' AND kind != 'file'
             ORDER BY kind, name, id LIMIT 30
-        """, (f"%{query}%",))
+        """, (like,))
         results = cur.fetchall()
     if as_json:
         return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
@@ -12939,6 +12974,7 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
 def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
                   limit: int = DEFAULT_RESULT_LIMIT,
                   *, raise_on_missing: bool = False) -> str:
+    _require_text("symbol", symbol)
     _validate_limit(limit)
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
@@ -13020,6 +13056,7 @@ def _validate_blast_hops(hops: int) -> None:
 def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,
                 as_json: bool = False, limit: int = DEFAULT_RESULT_LIMIT,
                 *, raise_on_missing: bool = False) -> str:
+    _require_text("target", target)
     _validate_blast_hops(hops)
     _validate_limit(limit)
     cur = conn.cursor()

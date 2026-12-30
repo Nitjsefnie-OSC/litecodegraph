@@ -33,6 +33,8 @@ from litecodegraph.core import (
     query_search,
     query_stats,
     DEFAULT_RESULT_LIMIT,
+    _check_bool,
+    _validate_blast_hops,
     _validate_limit,
     context_show,
     context_explore,
@@ -179,7 +181,86 @@ TOOLS = [
 ]
 
 
+_LEGACY_TOOLS = frozenset({
+    "codegraph_index", "codegraph_search", "codegraph_callers",
+    "codegraph_blast", "codegraph_stats"})
+
+
+def _legacy_problems(name: str, args: dict) -> list:
+    """Every argument problem in a legacy (plain-text) tool
+    call, collected before any DB lookup or indexing.
+
+    The legacy contract stays plain text — an ``ERROR: ...``
+    result with isError, never the show/explore envelope —
+    but invalid arguments are no longer discovered by
+    KeyError/TypeError deep in a query, silently defaulted
+    (``db: ""``, ``force: "false"``), or masked by a missing
+    index.  Unknown arguments are still ignored (the legacy
+    schemas are not strict), and blast gains no ``force``.
+    """
+    problems = []
+
+    def check_db():
+        db = args.get("db")
+        if db is not None and (not isinstance(db, str) or not db):
+            problems.append("db must be a non-empty string path.")
+
+    def check_text(field):
+        problem = _check_text(field, args.get(field))
+        if problem:
+            problems.append(problem)
+
+    def check_limit():
+        if "limit" in args:
+            try:
+                _validate_limit(args["limit"])
+            except ValueError as e:
+                problems.append(str(e))
+
+    if name == "codegraph_index":
+        # path is a filesystem path, not lookup text: any
+        # non-empty string is legal here (even " "), and the
+        # 2048-char/surrogate text rules do not apply; a
+        # missing/empty/non-string path is the error.
+        path = args.get("path")
+        if not isinstance(path, str) or not path:
+            problems.append("path must be a non-empty string.")
+        if "force" in args:
+            problem = _check_bool("force", args["force"])
+            if problem:
+                problems.append(problem)
+        check_db()
+    elif name == "codegraph_search":
+        check_text("query")
+        check_db()
+    elif name == "codegraph_callers":
+        check_text("symbol")
+        check_limit()
+        check_db()
+    elif name == "codegraph_blast":
+        check_text("target")
+        if "hops" in args:
+            try:
+                _validate_blast_hops(args["hops"])
+            except ValueError as e:
+                problems.append(str(e))
+        check_limit()
+        check_db()
+    elif name == "codegraph_stats":
+        check_db()
+    return problems
+
+
 def _handle_tool(name: str, args: dict) -> str:
+    # Legacy tools validate every argument up front, like
+    # show/explore: an invalid call is a plain-text ERROR
+    # (isError), reported in full, whether or not the index
+    # exists — never a missing-DB error masking it, and
+    # never a structured envelope.
+    if name in _LEGACY_TOOLS:
+        problems = _legacy_problems(name, args)
+        if problems:
+            return "ERROR: " + " ".join(problems), True
     db_path = args.get("db")
 
     if name == "codegraph_index":
@@ -255,16 +336,6 @@ def _handle_tool(name: str, args: dict) -> str:
         finally:
             conn.close()
         return _dumps(env), not env["ok"]
-
-    # Validate limit before the DB lookup, like show/explore
-    # validate their arguments up front.  An explicit null/0 is
-    # rejected, never silently defaulted.
-    if name in ("codegraph_callers", "codegraph_blast") \
-            and "limit" in args:
-        try:
-            _validate_limit(args["limit"])
-        except ValueError as e:
-            return f"ERROR: {e}", True
 
     # For query tools, resolve the db
     try:

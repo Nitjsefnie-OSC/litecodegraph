@@ -46,6 +46,17 @@ instead of silently answering from a partial graph.
 when the target cannot be found. A known symbol with no callers
 or affected symbols still returns a successful empty result.
 
+The five legacy tools (`codegraph_index`, `codegraph_search`,
+`codegraph_callers`, `codegraph_blast`, `codegraph_stats`)
+validate their arguments before any DB lookup or indexing —
+`query`/`symbol`/`target` must be a non-empty string of at most
+2048 characters without lone surrogates, index `path` a
+non-empty string, `db` a non-empty string or null, `force` a
+boolean, and `limit`/`hops` integers of at least 1 — and report
+every problem found as one plain-text `ERROR: ...` result with
+`isError: true`, never a structured envelope; unknown
+arguments are still ignored.
+
 A typical agent flow: `codegraph_index` once, then
 `codegraph_explore` with a question (or a symbol) for one-call
 context, `codegraph_show` for one symbol in depth, and
