@@ -860,6 +860,32 @@ def _is_python_venv_dir(path: str) -> bool:
     return os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
 
+def _git_boundary_value(raw) -> str:
+    """Stored git-boundary mode; anything unrecognised is unknown.
+
+    DB-controlled values are never echoed verbatim: a legacy DB
+    without the key, or a crafted/corrupt value, reports
+    "unknown" — never assumed to be either mode.
+    """
+    return raw if raw in ("git", "fallback") else "unknown"
+
+
+def _git_boundary_note(boundary: str) -> str:
+    """One-line explanation of a git-boundary mode for stats/doctor.
+
+    "fallback" deliberately does not claim a cause: it covers a
+    non-repository, a missing Git executable, a timeout, and any
+    other Git failure alike.
+    """
+    return {
+        "git": "git (tracked + non-ignored untracked files only)",
+        "fallback": "fallback (filesystem walk; git-ignored/generated "
+                    "files may be included)",
+        "unknown": "unknown (DB predates git-boundary tracking; "
+                   "re-run `codegraph index` to record it)",
+    }[_git_boundary_value(boundary)]
+
+
 def _index_completeness(conn: sqlite3.Connection, *, strict: bool = False) -> tuple:
     """Persisted (complete, failed) from meta.
 
@@ -11500,6 +11526,11 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     skipped_outside_root: list[str] = []
     root_resolved = Path(project_dir).resolve()
     git_files = _git_visible_paths(project_dir)
+    # Which boundary built this graph, derived from the same
+    # listing that drives the walk (never re-queried, so it cannot
+    # disagree with the graph).  An empty repository returns an
+    # empty set and is still "git" mode.
+    git_boundary = "git" if git_files is not None else "fallback"
     git_dirs = (_git_visible_directories(git_files)
                 if git_files is not None else None)
     for root, dirs, files in os.walk(
@@ -11901,6 +11932,11 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
          ("project_root", project_dir),
          ("indexed_at", indexed_at),
          ("config_fingerprint", config_fingerprint),
+         # Provenance, not graph content: deliberately kept out of
+         # the config fingerprint and the graph generation, so
+         # recording it forces no rebuild and invalidates no
+         # show/explore cursors.
+         ("git_boundary", git_boundary),
          # Completeness is persisted with the graph itself, so a
          # later queries (CLI or MCP) can tell "complete
          # graph, no callers" from "incomplete graph, no indexed
@@ -11933,6 +11969,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "invalidated": len(invalidated),
         "failed": failed_sorted,
         "complete": not failed_sorted,
+        "git_boundary": git_boundary,
         "elapsed_s": round(elapsed, 2),
         "db": db_path,
         "project_root": project_dir,
@@ -14336,6 +14373,7 @@ def diagnose_index(db_path: Optional[str] = None) -> dict:
     """Inspect a snapshot without creating, migrating or rebuilding the index."""
     result = dict(status="ok", error=None, db_path=db_path, project_root=None,
                   schema_version=None, id_version=None, resolver_version=None,
+                  git_boundary="unknown",
                   index_complete=None, index_failed=None, counts=None,
                   edges_by_kind=None, foreign_key_violations=None)
     try:
@@ -14361,7 +14399,14 @@ def diagnose_index(db_path: Optional[str] = None) -> dict:
             if "meta" in tables:
                 metadata = dict(conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
-                    "('project_root', 'id_version', 'resolver_version')"))
+                    "('project_root', 'id_version', 'resolver_version', "
+                    "'git_boundary')"))
+                # Informational only: normalise before the type
+                # check so this field can never flip the verdict.
+                # A fallback (or unknown) boundary is a legitimate
+                # index, never "incomplete" or "unreadable".
+                result["git_boundary"] = _git_boundary_value(
+                    metadata.pop("git_boundary", None))
                 if any(v is not None and not isinstance(v, str) for v in metadata.values()):
                     raise ValueError("Expected text in index metadata")
                 result.update(metadata)
@@ -14410,7 +14455,8 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
     # when it was last indexed (None for legacy unbound DBs).
     try:
         meta = dict(cur.execute(
-            "SELECT key, value FROM meta WHERE key IN ('project_root', 'indexed_at')"
+            "SELECT key, value FROM meta WHERE key IN "
+            "('project_root', 'indexed_at', 'git_boundary')"
         ).fetchall())
     except sqlite3.Error:
         meta = {}  # pre-meta legacy DB: unknown, not an error
@@ -14424,6 +14470,7 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
            "unresolved_reasons": unresolved_reasons,
            "project_root": meta.get("project_root"),
            "indexed_at": meta.get("indexed_at"),
+           "git_boundary": _git_boundary_value(meta.get("git_boundary")),
            "complete": complete,
            "failed": failed}
     if as_json:
@@ -14434,6 +14481,7 @@ def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
             f"Kinds: {edge_kinds}\n"
             f"Project: {out['project_root'] or '(unbound legacy DB)'}  "
             f"Indexed at: {out['indexed_at'] or 'unknown'}")
+    text += f"\nGit boundary: {_git_boundary_note(out['git_boundary'])}"
     if complete is False:
         text += ("\nIndex incomplete: could not read "
                  + ", ".join(failed)
