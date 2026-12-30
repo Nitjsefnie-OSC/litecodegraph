@@ -135,3 +135,38 @@ def test_legacy_or_invalid_boundary_reports_unknown(tmp_path, stored):
     assert report["git_boundary"] == "unknown"
     # Unknown provenance alone never makes a healthy index unreadable.
     assert report["status"] == "ok"
+
+
+def test_empty_git_repo_is_git_mode(tmp_path):
+    root = tmp_path / "empty"
+    root.mkdir()
+    _init_git(root)
+    db = tmp_path / "empty.db"
+    result = core.index_project(str(root), str(db), force=True)
+    assert result["git_boundary"] == "git"
+    assert _meta(db, "git_boundary") == "git"
+
+
+def test_mode_flip_updates_flag_incrementally(tmp_path, monkeypatch):
+    root, db = _project(tmp_path)
+    (root / ".gitignore").write_text("ignored.py\n")
+    (root / "ignored.py").write_text("def ignored(): pass\n")
+
+    def git_missing(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(core.subprocess, "run", git_missing)
+    assert core.index_project(
+        str(root), str(db), force=True)["git_boundary"] == "fallback"
+    monkeypatch.undo()
+    _init_git(root)
+    flipped = core.index_project(str(root), str(db))
+    assert flipped["git_boundary"] == "git"
+    assert _meta(db, "git_boundary") == "git"
+    conn = core.connect_readonly(str(db))
+    try:
+        names = {r[0] for r in conn.execute(
+            "SELECT name FROM symbols WHERE kind = 'function'")}
+    finally:
+        conn.close()
+    assert "ignored" not in names

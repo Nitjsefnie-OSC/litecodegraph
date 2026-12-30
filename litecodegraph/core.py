@@ -881,8 +881,10 @@ def _git_boundary_note(boundary: str) -> str:
         "git": "git (tracked + non-ignored untracked files only)",
         "fallback": "fallback (filesystem walk; git-ignored/generated "
                     "files may be included)",
-        "unknown": "unknown (DB predates git-boundary tracking; "
-                   "re-run `codegraph index` to record it)",
+        # Neutral: "unknown" also covers a missing/broken DB and
+        # an invalid stored value, not only a pre-feature DB.
+        "unknown": "unknown (not recorded; re-run "
+                   "`codegraph index` to record it)",
     }[_git_boundary_value(boundary)]
 
 
