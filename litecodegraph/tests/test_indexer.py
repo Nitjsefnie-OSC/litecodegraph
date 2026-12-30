@@ -95,7 +95,10 @@ def test_query_callers(db):
         "file": "src/main.py",
         "line_start": 4,
         "callers": ["src/main.py::main"],
+        "total": 1,
+        "truncated": False,
     }], result
+    assert result["total"] == 1 and result["truncated"] is False
 
 
 def test_query_blast(db):
@@ -2001,8 +2004,19 @@ def test_blast_wide_fanin_chunks_placeholders(tmp_path):
         "INSERT INTO edges VALUES (?, ?, 'calls', 'm.py')",
         [(f"m.py::u{i}", f"m.py::c{i}") for i in range(1200)])
     conn.commit()
-    blast = json.loads(query_blast(conn, "target", hops=2, as_json=True))
+    # Default limit caps each hop at 200 shown, totals stay exact.
+    capped = json.loads(query_blast(conn, "target", hops=2, as_json=True))
+    assert len(capped["hops"]["1"]) == 200
+    assert len(capped["hops"]["2"]) == 200
+    assert capped["hop_totals"] == {"1": 1200, "2": 1200}
+    assert capped["total"] == 2400 and capped["truncated"] is True
+    callers = json.loads(query_callers(conn, "target", as_json=True))
+    assert len(callers["callers"][0]["callers"]) == 200
+    assert callers["total"] == 1200 and callers["truncated"] is True
+    blast = json.loads(query_blast(
+        conn, "target", hops=2, as_json=True, limit=1200))
     conn.close()
+    assert blast["truncated"] is False and blast["total"] == 2400
     assert len(blast["hops"]["1"]) == 1200, blast["hops"].keys()
     hop2 = set(blast["hops"]["2"])
     assert len(hop2) == 1200, len(hop2)
