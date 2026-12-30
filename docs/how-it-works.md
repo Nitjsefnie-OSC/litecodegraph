@@ -285,8 +285,10 @@ once for the current ID scheme; queries never migrate a DB.
 
 ## Incremental indexing
 
-Re-running `index` skips unchanged files (mtime + content-hash check),
-but re-resolves unchanged importers of a changed/new/deleted file
+Re-running `index` skips unchanged files (content-hash check —
+mtime and size are never trusted on their own, and a
+touched-but-identical file is unchanged), but re-resolves
+unchanged importers of a changed/new/deleted file
 (transitively), aiming to match a force index — changing a
 wildcard target or a Rust/Go target symbol should update callers
 the same way, and stored edges/unresolved rows are revalidated
@@ -300,7 +302,19 @@ module-root calls), not a universal guarantee, so use
 dependency specifiers (imports, re-exports, literal
 `require`/`import()`) are read from the syntax tree, so legal
 trivia such as a comment between `from` and the specifier
-cannot hide a facade's dependency on its target.
+cannot hide a facade's dependency on its target. When every file
+hash-verifies unchanged and the stored index is exactly current
+(ID/resolver versions, project root, config fingerprint,
+persisted completeness, a valid generation, and the FTS index in
+step with the symbols table), the run short-circuits as a no-op:
+it publishes only metadata (fresh `indexed_at`, the current
+git-boundary mode, any dependency backfill or mtime/size drift),
+keeps the stored generation so show/explore cursors stay valid,
+and skips staging, resolution, edge revalidation and the FTS
+rebuild, while anything less exact — a deleted, renamed or
+newly ignored file, a failed read, a config/version change, a
+legacy DB missing a marker, FTS desync, or an incomplete index
+becoming complete — takes the full path and re-stamps the DB.
 
 Symlinks: directory symlinks are never followed. A file symlink
 whose target resolves inside the project root is indexed under

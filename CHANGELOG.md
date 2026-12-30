@@ -6,6 +6,15 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Changed
+- Re-indexing an unchanged project is now a no-op short-circuit: every file
+  is hash-verified (mtime/size are never trusted alone, and a touched but
+  identical file is unchanged), and when the stored index is exactly current
+  the run publishes only metadata (`indexed_at`, git-boundary mode,
+  dependency backfill, mtime/size drift), keeps the stored generation so
+  cursors stay valid, and skips resolution, edge revalidation and the FTS
+  rebuild. Anything less exact takes the full path and re-stamps the DB.
+- The index result's `db` is now the canonical DB path (symlinks resolved),
+  matching the path the index lockfile is taken on.
 - `callers`/`blast` output is now capped at 200 shown per matched symbol /
   per hop by default (`--limit` CLI, `limit` MCP, at least 1, no maximum).
   JSON always reports exact `total`/`truncated` (plus per-candidate totals
