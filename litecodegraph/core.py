@@ -9,6 +9,7 @@ options and see the CLI reference in README.md for examples.
 from __future__ import annotations
 
 import ast
+import errno
 import os
 import json
 import math
@@ -21,8 +22,20 @@ import posixpath
 import tempfile
 import subprocess
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
+
+# OS advisory file locking for the index lockfile (see _index_lock).
+# Exactly one of these exists per platform; both are stdlib.
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
 
 # ── Tree-sitter ─────────────────────────────────────────────────────────────────
 import tree_sitter
@@ -476,6 +489,195 @@ def default_db_path(project_dir: str) -> str:
     return os.path.join(_codegraph_dir(), f"{name}-{digest}.db")
 
 
+# ── Index lockfile ──────────────────────────────────────────────────────────────
+# Two index runs against the same DB (a manual `index` racing `watch`, two
+# MCP servers, a force rebuild racing an incremental run) must never
+# interleave: the incremental path purges/inserts in one long transaction
+# while the force path atomically replaces the file, so a race can lose
+# rows or resurrect a stale graph.  index_project() therefore holds an OS
+# advisory lock on a sidecar file, `<canonical-db>.lock`, for the whole
+# run.  The lock is the kernel's, not the file's existence: the sidecar
+# is never unlinked (unlinking would let a waiter lock a fresh inode
+# while the holder still holds the old one), a crashed holder's lock is
+# released by the kernel with no stale-lock stealing, and leftover
+# holder metadata in the file is ignored.  Read-only paths never take
+# (or create) the lock.  Different DBs lock independently.
+
+# How long an index run waits for another run on the same DB before
+# giving up with IndexLockTimeout.  Module-level so tests (and embedders)
+# can monkeypatch it; read at acquire time, never captured as a default.
+_INDEX_LOCK_TIMEOUT_S = 30.0
+_INDEX_LOCK_POLL_S = 0.05
+
+
+class IndexLockTimeout(OSError):
+    """Another index run holds this DB's lock past the wait bound.
+
+    Carries `db_path` / `lock_path` (canonical), `waited_s`, and the
+    holder's `holder_pid` when its metadata could be read (else None).
+    An OSError, so existing OSError handlers keep working; the CLI
+    catches it first to print a wait/retry hint.
+    """
+
+    def __init__(self, db_path: str, lock_path: str, waited_s: float,
+                 holder_pid: Optional[int] = None):
+        self.db_path = db_path
+        self.lock_path = lock_path
+        self.waited_s = waited_s
+        self.holder_pid = holder_pid
+        holder = (f" (holder pid {holder_pid})"
+                  if holder_pid is not None else "")
+        super().__init__(
+            f"another index running for {db_path}{holder}: timed out "
+            f"after waiting {waited_s:.1f}s for lock file {lock_path}; "
+            "retry once it finishes (do not delete the lock file — "
+            "the lock is held by the OS and released when the holder "
+            "exits, even if it crashes)")
+
+
+def _canonical_db_path(db_path: str) -> str:
+    """Canonical path for locking/dispatch, so aliases share one lock.
+
+    An existing DB resolves fully (a symlinked DB locks beside its
+    target); a not-yet-created DB resolves its parent directory (a
+    symlinked parent aliases to the same lock) and keeps its basename.
+    """
+    expanded = os.path.expanduser(db_path)
+    if os.path.exists(expanded):
+        return os.path.realpath(expanded)
+    absolute = os.path.abspath(expanded)
+    return os.path.join(os.path.realpath(os.path.dirname(absolute)),
+                        os.path.basename(absolute))
+
+
+def _try_lock_fd(fd: int) -> bool:
+    """One non-blocking lock attempt: True acquired, False contended.
+
+    POSIX locks the whole file with flock; Windows locks byte 0 only
+    (holder metadata lives at offset >= 1, readable by waiters on both
+    platforms).  Any error other than contention propagates — indexing
+    fails closed rather than running unlocked.
+    """
+    try:
+        if os.name == "nt" and msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:  # pragma: no cover - no stdlib locker on this platform
+            raise OSError("no OS file-locking primitive available")
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK,
+                       getattr(errno, "EDEADLK", errno.EAGAIN)):
+            return False
+        raise
+    return True
+
+
+def _unlock_fd(fd: int) -> None:
+    if os.name == "nt" and msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _read_lock_holder_pid(fd: int) -> Optional[int]:
+    """Best-effort holder pid from lockfile metadata (offset >= 1)."""
+    try:
+        os.lseek(fd, 1, os.SEEK_SET)
+        data = os.read(fd, 4096)
+    except OSError:
+        return None
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("pid="):
+            try:
+                return int(line[4:].strip())
+            except ValueError:
+                return None
+    return None
+
+
+@contextmanager
+def _index_lock(db_path: str):
+    """Hold the exclusive index lock for canonical `db_path`.
+
+    Polls non-blockingly for up to _INDEX_LOCK_TIMEOUT_S, then raises
+    IndexLockTimeout.  A lock path that is a symlink, a directory, or
+    otherwise unopenable fails closed with OSError before any indexing:
+    following a planted symlink could truncate an unrelated file, and
+    running unlocked would reintroduce the race this exists to stop.
+    The sidecar file itself is never unlinked.
+    """
+    lock_path = db_path + ".lock"
+    if os.path.islink(lock_path) or os.path.isdir(lock_path):
+        raise OSError(
+            f"Refusing to index: index lock path {lock_path} exists "
+            "but is not a regular file. Move it aside and retry; "
+            "nothing was indexed.")
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o644)
+    except OSError as e:
+        raise OSError(
+            f"cannot open index lock file {lock_path} ({e}); "
+            "refusing to index without the lock") from e
+    try:
+        os.set_inheritable(fd, False)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(
+                f"Refusing to index: index lock path {lock_path} is "
+                "not a regular file. Move it aside and retry; "
+                "nothing was indexed.")
+        timeout = max(0.0, float(_INDEX_LOCK_TIMEOUT_S))
+        started = time.monotonic()
+        deadline = started + timeout
+        while not _try_lock_fd(fd):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise IndexLockTimeout(
+                    db_path, lock_path, time.monotonic() - started,
+                    _read_lock_holder_pid(fd))
+            time.sleep(min(_INDEX_LOCK_POLL_S, remaining))
+        try:
+            # Byte 0 is the Windows lock byte; holder metadata starts
+            # at offset 1 so waiters can read the pid on both platforms.
+            # Truncating first drops any stale metadata from a previous
+            # (possibly crashed) holder.
+            os.ftruncate(fd, 1)
+            metadata = (
+                f"pid={os.getpid()}\n"
+                f"started={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+                f"db={db_path}\n").encode("utf-8")
+            os.lseek(fd, 0, os.SEEK_SET)
+            payload = memoryview(b"\0" + metadata)
+            while payload:
+                payload = payload[os.write(fd, payload):]
+        except BaseException:
+            try:
+                _unlock_fd(fd)
+            except OSError:
+                pass  # close() in the outer finally releases it
+            raise
+        try:
+            yield
+        finally:
+            # Clear holder metadata before unlocking so a waiter that
+            # times out never reports this (finished) run as holder.
+            try:
+                os.ftruncate(fd, 1)
+            except OSError:
+                pass
+            try:
+                _unlock_fd(fd)
+            except OSError:
+                pass  # close() below releases the lock regardless
+    finally:
+        os.close(fd)
+
+
 def _db_meta(db_path: str) -> dict:
     """Read the `meta` table of an existing DB without modifying it.
 
@@ -688,8 +890,13 @@ def connect(db_path: str) -> sqlite3.Connection:
     parent = os.path.dirname(db_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=5)
     try:
+        # Wait out a concurrent reader/writer briefly instead of
+        # failing instantly with "database is locked"; the index
+        # lockfile serializes index runs, this covers the rest.
+        # Journal mode stays the default (no WAL sidecars).
+        conn.execute("PRAGMA busy_timeout = 5000")
         tables = {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         if tables & {"files", "symbols", "edges"} and \
@@ -762,8 +969,9 @@ def connect_readonly(db_path: str) -> sqlite3.Connection:
             "`codegraph index <project>` first (indexing creates "
             "the DB), or pass an existing DB with --db.")
     uri = Path(os.path.abspath(expanded)).as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
     try:
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA query_only = ON")
         _validate_index_schema(conn, expanded)
     except sqlite3.Error as e:
@@ -12027,29 +12235,55 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     prior graph.  Files that cannot be read keep their previously
     indexed rows and are reported in result["failed"] with
     result["complete"] False, never silently dropped.
+
+    Runs on the same DB are serialized by an OS advisory lockfile
+    (`<db>.lock`, never unlinked): a concurrent run waits up to
+    _INDEX_LOCK_TIMEOUT_S, then raises IndexLockTimeout without
+    touching the DB.
     """
+    # Validate the project before creating anything (DB parent, lock
+    # file): a typo'd path must leave no trace and hold no lock.
+    if not os.path.exists(os.path.expanduser(project_dir)):
+        raise FileNotFoundError(
+            f"Project directory does not exist: {project_dir}. "
+            "Refusing to index (an existing index is left untouched).")
+    if not os.path.isdir(os.path.expanduser(project_dir)):
+        raise NotADirectoryError(
+            f"Project path is not a directory: {project_dir}. "
+            "Refusing to index (an existing index is left untouched).")
     resolved = str(Path(project_dir).expanduser().resolve())
-    db = (default_db_path(resolved) if db_path is None
-          else os.path.expanduser(db_path))
-    # Destination ownership: an existing destination that is not
-    # a litecodegraph database (a plain-text file, a foreign
-    # SQLite file, a directory) is never overwritten — not by
-    # --force's atomic replace and not incrementally.  A typo'd
-    # --db must not destroy an unrelated file.  A nonexistent
-    # destination is created; an existing index DB (including a
-    # legacy one, or one bound to another project) may be rebuilt.
-    if os.path.lexists(db) and not _is_litecodegraph_db(db):
-        raise OSError(
-            f"Refusing to overwrite {db}: it exists but is not a "
-            "litecodegraph database. Move it aside or choose "
-            "another --db path; the file was left untouched.")
-    if force:
-        return _atomic_force_rebuild(resolved, db, import_map)
-    try:
-        return _index_project_in_place(
-            resolved, db, force=False, import_map=import_map)
-    except _ForceRebuildNeeded:
-        return _atomic_force_rebuild(resolved, db, import_map)
+    db = _canonical_db_path(
+        default_db_path(resolved) if db_path is None
+        else os.path.expanduser(db_path))
+    parent = os.path.dirname(db)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    # One index run per DB at a time (see _index_lock): the ownership
+    # check and the whole dispatch — incremental, force, and the
+    # incompatible-DB fallback to an atomic rebuild — happen inside
+    # the lock, so a racing run cannot swap the destination between
+    # the check and the write.  _index_project_in_place and
+    # _atomic_force_rebuild deliberately do not re-acquire it.
+    with _index_lock(db):
+        # Destination ownership: an existing destination that is not
+        # a litecodegraph database (a plain-text file, a foreign
+        # SQLite file, a directory) is never overwritten — not by
+        # --force's atomic replace and not incrementally.  A typo'd
+        # --db must not destroy an unrelated file.  A nonexistent
+        # destination is created; an existing index DB (including a
+        # legacy one, or one bound to another project) may be rebuilt.
+        if os.path.lexists(db) and not _is_litecodegraph_db(db):
+            raise OSError(
+                f"Refusing to overwrite {db}: it exists but is not a "
+                "litecodegraph database. Move it aside or choose "
+                "another --db path; the file was left untouched.")
+        if force:
+            return _atomic_force_rebuild(resolved, db, import_map)
+        try:
+            return _index_project_in_place(
+                resolved, db, force=False, import_map=import_map)
+        except _ForceRebuildNeeded:
+            return _atomic_force_rebuild(resolved, db, import_map)
 
 
 # ── Query helpers ──────────────────────────────────────────────────────────────
@@ -14709,12 +14943,31 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     # Baseline BEFORE the initial index, then re-check: a change
     # landing during that index is detected and reindexed, not
     # silently absorbed into the baseline.
+    #
+    # Another index run holding the DB lock past the wait bound is
+    # not fatal to watch: warn, keep the baseline where it was (so
+    # the change is retried next poll, not absorbed), and do not
+    # count a reindex that never ran.  If even the initial index
+    # times out, baseline=None is the sentinel for "no successful
+    # index yet": the first poll reindexes unconditionally, since
+    # there is no trustworthy baseline to diff against.
     baseline = snapshot()
-    index_project(project_dir, db_path, force=False)
-    current = snapshot()
-    if current != baseline:
+    try:
         index_project(project_dir, db_path, force=False)
-        baseline = current
+    except IndexLockTimeout as e:
+        if not quiet:
+            print(f"warning: {e}; will retry on the next poll")
+        baseline = None
+    if baseline is not None:
+        current = snapshot()
+        if current != baseline:
+            try:
+                index_project(project_dir, db_path, force=False)
+                baseline = current
+            except IndexLockTimeout as e:
+                if not quiet:
+                    print(f"warning: {e}; will retry on the next poll")
+                baseline = None
     if not quiet:
         print(f"Watching {project_dir} → {db_path} (poll {interval}s, Ctrl-C to stop)")
 
@@ -14723,23 +14976,32 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
         while True:
             time.sleep(interval)
             current = snapshot()
-            changed = (
-                [p for p, m in current.items() if baseline.get(p) != m]
-                + [p for p in baseline if p not in current]
-            )
-            if changed:
-                result = index_project(project_dir, db_path, force=False)
-                reindexes += 1
-                if not quiet:
-                    note = f"reindexed after {len(changed)} file change(s)"
-                    if result.get("indexed"):
-                        note += f" ({result['indexed']} updated)"
-                    print(note)
-                    if result.get("failed"):
-                        print("warning: could not read "
-                              + ", ".join(result["failed"])
-                              + " (previous index rows kept)")
-                baseline = current
+            if baseline is None:
+                changed = []
+            else:
+                changed = (
+                    [p for p, m in current.items() if baseline.get(p) != m]
+                    + [p for p in baseline if p not in current]
+                )
+            if baseline is None or changed:
+                try:
+                    result = index_project(project_dir, db_path, force=False)
+                except IndexLockTimeout as e:
+                    if not quiet:
+                        print(f"warning: {e}; will retry on the next poll")
+                else:
+                    if baseline is not None:
+                        reindexes += 1
+                        if not quiet:
+                            note = f"reindexed after {len(changed)} file change(s)"
+                            if result.get("indexed"):
+                                note += f" ({result['indexed']} updated)"
+                            print(note)
+                            if result.get("failed"):
+                                print("warning: could not read "
+                                      + ", ".join(result["failed"])
+                                      + " (previous index rows kept)")
+                    baseline = current
             if once:
                 break
     except KeyboardInterrupt:

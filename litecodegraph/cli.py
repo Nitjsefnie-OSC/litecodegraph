@@ -14,6 +14,7 @@ import sys
 from litecodegraph import __version__
 
 from litecodegraph.core import (
+    IndexLockTimeout,
     default_db_path,
     diagnose_index,
     connect_readonly,
@@ -287,6 +288,12 @@ def main():
             result = index_project(args.project, db_path, force=args.force, import_map=imap)
         except (FileNotFoundError, NotADirectoryError, ValueError) as e:
             _fail(e, "check the project path and --import-map JSON")
+        except IndexLockTimeout as e:
+            # Another index run on this DB outlasted the wait bound;
+            # the DB was not touched.  Wait/retry, never delete the
+            # lock file (the OS releases the lock when it exits).
+            _fail(e, "wait for the other index to finish, then retry; "
+                     "do not delete the .lock file")
         except OSError as e:
             # e.g. an incomplete force rebuild refusing to replace
             # the previous index (unreadable files), or a --db
