@@ -285,8 +285,10 @@ once for the current ID scheme; queries never migrate a DB.
 
 ## Incremental indexing
 
-Re-running `index` skips unchanged files (mtime + content-hash check),
-but re-resolves unchanged importers of a changed/new/deleted file
+Re-running `index` skips unchanged files (content-hash check —
+mtime and size are never trusted on their own, and a
+touched-but-identical file is unchanged), but re-resolves
+unchanged importers of a changed/new/deleted file
 (transitively), aiming to match a force index — changing a
 wildcard target or a Rust/Go target symbol should update callers
 the same way, and stored edges/unresolved rows are revalidated
@@ -300,7 +302,30 @@ module-root calls), not a universal guarantee, so use
 dependency specifiers (imports, re-exports, literal
 `require`/`import()`) are read from the syntax tree, so legal
 trivia such as a comment between `from` and the specifier
-cannot hide a facade's dependency on its target.
+cannot hide a facade's dependency on its target. When every file
+hash-verifies unchanged and the stored markers are exactly
+current (ID/resolver versions, project root, config
+fingerprint, persisted completeness, a well-shaped generation,
+FTS rows exactly matching the symbols table, and no stored
+edge/unresolved row that revalidation would demote or
+promote), the run short-circuits as a no-op: it publishes only
+metadata (fresh `indexed_at`, the current git-boundary mode,
+any dependency backfill or mtime/size drift), keeps the stored
+generation so show/explore cursors stay valid, and skips
+staging, resolution, edge revalidation and the FTS rebuild,
+while anything less exact — a deleted, renamed or newly
+ignored file, a failed read, a config/version change, a legacy
+DB missing a marker, FTS desync, or an incomplete index
+becoming complete — takes the full path and re-stamps the DB.
+"Exactly current" describes those markers and checks; it is
+not forgery-proof. The stored generation is shape-checked only
+and, with the other meta markers, is trusted as stored rather
+than recomputed against the graph — recomputing it would hash
+every stored row and defeat the short-circuit — so a crafted
+or corrupt DB whose generation/meta do not match its graph can
+still no-op and keep reporting them. Use `--force` to repair a
+DB you do not trust that far: it rebuilds the graph and
+re-stamps the metadata.
 
 Symlinks: directory symlinks are never followed. A file symlink
 whose target resolves inside the project root is indexed under

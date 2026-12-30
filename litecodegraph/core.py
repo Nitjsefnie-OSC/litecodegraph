@@ -11618,10 +11618,11 @@ def _revalidate_stored_edges(cur) -> tuple:
     destroys another file's facts.  An unresolved row is promoted
     back to an edge only when it is eligible on all three counts:
     reason missing_module/missing_symbol, candidate provenance
-    (promotable=1: the raw_target was emitted as a concrete
-    candidate symbol ID, not a spelling), and that exact symbol
-    (in the file its ID names) plus from_id now exist — so a
-    target appearing later resolves even when dependency
+    (promotable truthy, normally stored as 1: the raw_target was
+    emitted as a concrete candidate symbol ID, not a spelling),
+    and that exact symbol (in the file its ID names) plus from_id
+    now exist — so a target appearing later resolves even when
+    dependency
     invalidation did not re-extract the owner, while an
     external/ambiguous/unknown_receiver/incomplete_index row
     never promotes by raw-spelling coincidence with a symbol ID.
@@ -11785,6 +11786,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
          else (_go_mod_text or ""), package_types, sorted(source_links)],
         sort_keys=True).encode()).hexdigest()
 
+    meta: dict[str, str] = {}
     if not force:
         # Compatibility guards: a populated DB that is incompatible
         # with an incremental run must be rebuilt from scratch — but
@@ -11802,10 +11804,15 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         #   * Resolver version: extraction/resolution semantics
         #     changed since this DB was built (or it predates the
         #     marker), so stored edges/deps may be stale invisibly.
+        # The extra keys feed the no-op gate below (completeness,
+        # generation, recorded boundary); the guards use only the
+        # first four.
         meta = dict(cur.execute(
             "SELECT key, value FROM meta WHERE key IN "
             "('id_version', 'resolver_version', 'project_root', "
-            "'config_fingerprint')"
+            "'config_fingerprint', 'git_boundary', "
+            "'index_generation', 'index_complete', 'index_failed', "
+            "'indexed_at')"
         ).fetchall())
         has_symbols = cur.execute(
             "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
@@ -11835,8 +11842,8 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         conn.commit()
         existing: dict[str, tuple] = {}
     else:
-        cur.execute("SELECT path, mtime, hash FROM files")
-        existing = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+        cur.execute("SELECT path, mtime, hash, size FROM files")
+        existing = {r[0]: (r[1], r[2], r[3]) for r in cur.fetchall()}
 
     _REEXPORTS = {}
     _WILDCARD_IMPORTS = {}
@@ -11897,6 +11904,11 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     unchanged = []
     unchanged_deps: dict[str, set] = {}
     code_cache: dict[str, str] = {}
+    # (mtime, size, rel) for hash-equal files whose stored stat
+    # drifted (touch, checkout, legacy NULL mtime): the graph is
+    # unchanged, but the files row is refreshed on publish so the
+    # stored stat never stays stale (or NULL) forever.
+    stat_drift: list[tuple] = []
     for full in py_files:
         rel = os.path.relpath(full, project_dir)
         try:
@@ -11906,9 +11918,12 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
             # previously indexed rows, report, move on.
             failed_reads.append(rel)
             continue
-        if rel in existing and not force and abs(st.st_mtime - existing[rel][0]) < 0.01:
-            # mtime unchanged is not proof of unchanged content (git
-            # checkout, touch -r): verify against the stored hash.
+        if rel in existing and not force:
+            # Neither mtime nor size is proof of unchanged content
+            # (git checkout, touch -r, same-size edit with a
+            # preserved mtime), and a changed mtime is not proof of
+            # changed content either (touch): always verify against
+            # the stored hash, whatever the stat says.
             try:
                 code = open(full, "r", errors="replace").read()
             except OSError:
@@ -11916,6 +11931,9 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
                 continue
             file_hash = hashlib.md5(code.encode("utf-8", errors="replace")).hexdigest()
             if existing[rel][1] is not None and file_hash == existing[rel][1]:
+                if existing[rel][0] != st.st_mtime \
+                        or existing[rel][2] != st.st_size:
+                    stat_drift.append((st.st_mtime, st.st_size, rel))
                 unchanged.append((full, rel, st))
                 if rel in stored_deps:
                     unchanged_deps[rel] = stored_deps[rel]
@@ -11960,6 +11978,134 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
                 affected.add(rel)
                 progress = True
     to_reindex.extend(invalidated)
+
+    # No-op short-circuit: every current file hash-verified equal
+    # to its stored row, nothing deleted, nothing failed to read,
+    # and the stored markers are exactly current — same ID/resolver
+    # versions, root and config fingerprint, persisted complete
+    # with no failures, a well-shaped stored generation, FTS rows
+    # exactly matching symbols (rowid plus name/file/kind, checked
+    # in both directions, so same-count FTS corruption is still
+    # desync), and stored edges that revalidation would leave
+    # untouched (no dangling edge, no promotable unresolved row
+    # whose target now exists — a crafted or legacy DB can hold
+    # either even when every file is unchanged).  The promotable
+    # predicate mirrors revalidation's Python truthiness
+    # (`not promotable`: NULL/0 skip, any nonzero promotes), and
+    # the target-file expression mirrors str.partition("::")[0]
+    # (the whole string when there is no "::").
+    # "Exactly current" is a claim about those markers and checks,
+    # not forgery-proofing: the stored generation is shape-checked
+    # only and, with the other meta markers, is trusted as stored
+    # rather than recomputed against the graph (recomputing it
+    # would hash every stored row and defeat the short-circuit),
+    # so a crafted or corrupt DB whose generation/meta do not
+    # match its graph can still no-op and keep echoing them.
+    # `--force` is the repair for a DB not trusted that far: it
+    # rebuilds the graph and re-stamps the metadata.  Within that
+    # trust, the stored graph is taken to be the graph this run
+    # would publish, so skip staging, resolution, edge
+    # revalidation, the FTS rebuild and the generation hash;
+    # publish only metadata (fresh indexed_at, the current git
+    # boundary — provenance, not a gate condition, so a
+    # git/fallback flip is still a no-op — any deps/reexports
+    # backfill, and stat drift) in one transaction and return the
+    # stored generation unchanged, so show/explore cursors stay
+    # valid.  Anything less exact — a deleted/renamed/newly-ignored
+    # file, a failed read or walk, a config/resolver/ID change, a
+    # legacy DB missing a marker, FTS desync, an incomplete index
+    # becoming complete, an empty project not yet stamped — falls
+    # through to the full path below, which repairs and re-stamps
+    # it.
+    if (not force and not to_reindex and not deleted_paths
+            and not failed_reads
+            and meta.get("id_version") == ID_VERSION
+            and meta.get("resolver_version") == RESOLVER_VERSION
+            and meta.get("project_root") == project_dir
+            and meta.get("config_fingerprint") == config_fingerprint
+            and meta.get("index_complete") == "1"
+            and meta.get("index_failed") == "[]"
+            and (stored_generation := _index_generation(conn))
+            is not None
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM symbols s "
+                "LEFT JOIN symbols_fts f ON f.rowid = s.rowid "
+                "WHERE f.rowid IS NULL "
+                "OR f.name IS NOT s.name "
+                "OR f.file IS NOT s.file "
+                "OR f.kind IS NOT s.kind)").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM symbols_fts f "
+                "LEFT JOIN symbols s ON s.rowid = f.rowid "
+                "WHERE s.rowid IS NULL "
+                "OR f.name IS NOT s.name "
+                "OR f.file IS NOT s.file "
+                "OR f.kind IS NOT s.kind)").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM edges e "
+                "LEFT JOIN symbols f ON f.id = e.from_id "
+                "LEFT JOIN symbols t ON t.id = e.to_id "
+                "WHERE f.id IS NULL OR t.id IS NULL)").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM unresolved_edges u "
+                "JOIN symbols f ON f.id = u.from_id "
+                "JOIN symbols t ON t.id = u.raw_target "
+                "JOIN files tf ON tf.path = t.file "
+                "WHERE u.promotable IS NOT NULL "
+                "AND u.promotable <> 0 "
+                "AND u.reason IN (?, ?) "
+                "AND t.file = CASE "
+                "WHEN instr(u.raw_target, '::') > 0 "
+                "THEN substr(u.raw_target, 1, "
+                "instr(u.raw_target, '::') - 1) "
+                "ELSE u.raw_target END)",
+                _PROMOTABLE_REASONS).fetchone()[0]):
+        unresolved_total = cur.execute(
+            "SELECT COUNT(*) FROM unresolved_edges").fetchone()[0]
+        indexed_at = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        cur.executemany(
+            "DELETE FROM meta WHERE key = ?",
+            [(k,) for k in sorted(meta_deletes - set(meta_updates))],
+        )
+        cur.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [("indexed_at", indexed_at),
+             ("git_boundary", git_boundary)]
+            + sorted(meta_updates.items()),
+        )
+        cur.executemany(
+            "UPDATE files SET mtime = ?, size = ? WHERE path = ?",
+            stat_drift,
+        )
+        conn.commit()
+        conn.close()
+        return {
+            "indexed": 0,
+            "skipped": len(py_files) + len(skipped_outside_root),
+            "skipped_outside_root": sorted(skipped_outside_root),
+            "symbols": 0,
+            "edges": 0,
+            "unresolved": unresolved_total,
+            "edges_demoted": 0,
+            "unresolved_promoted": 0,
+            "reexports_followed": 0,
+            "wildcard_edges_resolved": 0,
+            "go_edges_resolved": 0,
+            "rust_edges_dropped": 0,
+            "js_imports_resolved": 0,
+            "js_members_demoted": 0,
+            "invalidated": 0,
+            "failed": [],
+            "complete": True,
+            "git_boundary": git_boundary,
+            "elapsed_s": round(time.time() - t0, 2),
+            "db": db_path,
+            "project_root": project_dir,
+            "indexed_at": indexed_at,
+            "generation": stored_generation,
+        }
 
     # Stage every read BEFORE purging anything: a file that cannot
     # be read keeps its previously indexed symbols/edges and is
@@ -12130,6 +12276,12 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # the transaction, before commit, from the stored rows.
     generation = _graph_generation(
         cur, not failed_sorted, failed_sorted)
+    # Refresh drifted stats for hash-equal files this run did not
+    # reindex (reindexed files already upserted theirs above).
+    cur.executemany(
+        "UPDATE files SET mtime = ?, size = ? WHERE path = ?",
+        stat_drift,
+    )
     cur.executemany(
         "DELETE FROM meta WHERE key = ?",
         [(k,) for k in sorted(meta_deletes - set(meta_updates))],
