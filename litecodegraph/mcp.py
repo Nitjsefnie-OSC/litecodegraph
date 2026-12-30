@@ -33,6 +33,7 @@ from litecodegraph.core import (
     query_search,
     query_stats,
     DEFAULT_RESULT_LIMIT,
+    DEFAULT_SEARCH_LIMIT,
     _check_bool,
     _validate_blast_hops,
     _validate_limit,
@@ -95,8 +96,11 @@ TOOLS = [
     _tool_schema(
         "codegraph_search",
         "FTS5 full-text search over symbols. Warns when the index "
-        "is incomplete or its completeness is unknown.",
+        "is incomplete or its completeness is unknown. "
+        "Output is capped (default 30); truncated output ends with a "
+        "(+ N more) line, never silently partial.",
         {"query": {"type": "string", "description": "Search term", "required": True},
+         "limit": {"type": "integer", "minimum": 1, "description": "Max symbols shown (at least 1, default 30)"},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
@@ -232,6 +236,7 @@ def _legacy_problems(name: str, args: dict) -> list:
         check_db()
     elif name == "codegraph_search":
         check_text("query")
+        check_limit()
         check_db()
     elif name == "codegraph_callers":
         check_text("symbol")
@@ -348,7 +353,9 @@ def _handle_tool(name: str, args: dict) -> str:
 
     try:
         if name == "codegraph_search":
-            return query_search(conn, args["query"]), False
+            return query_search(
+                conn, args["query"],
+                limit=args.get("limit", DEFAULT_SEARCH_LIMIT)), False
         if name == "codegraph_callers":
             return query_callers(
                 conn, args["symbol"],

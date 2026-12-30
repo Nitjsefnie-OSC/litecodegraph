@@ -27,6 +27,7 @@ from litecodegraph.core import (
     query_stats,
     export_graph,
     DEFAULT_RESULT_LIMIT,
+    DEFAULT_SEARCH_LIMIT,
     watch_project,
     diff_indexes,
     load_import_map,
@@ -34,7 +35,6 @@ from litecodegraph.core import (
     _validate_blast_hops,
     _validate_limit,
     _git_boundary_note,
-    _completeness_warning,
     _check_text,
     _dumps,
     _error_envelope,
@@ -142,6 +142,10 @@ def main():
     # search
     p = sub.add_parser("search", help="FTS5 symbol search")
     p.add_argument("query", help="Text to search for in symbol names")
+    p.add_argument("--limit", type=int, default=DEFAULT_SEARCH_LIMIT,
+                   help="Max symbols shown (at least 1, default 30); JSON "
+                        "reports total/truncated, text adds a (+ N more) "
+                        "line")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
@@ -325,7 +329,7 @@ def main():
         return
 
     # ── query commands ──
-    if args.command in ("callers", "blast"):
+    if args.command in ("callers", "blast", "search"):
         try:
             _validate_limit(args.limit)
         except ValueError as e:
@@ -396,16 +400,8 @@ def main():
             print(query_blast(conn, args.target, hops=args.hops,
                               as_json=as_json, limit=args.limit))
         elif args.command == "search":
-            print(query_search(conn, args.query, as_json))
-            if as_json:
-                # search --json stdout is a bare list (kept for
-                # compatibility), so completeness cannot ride in
-                # the payload; warn on stderr instead of silently
-                # answering from a partial graph.  Text search
-                # already carries the warning inline.
-                warning = _completeness_warning(conn)
-                if warning:
-                    print(warning, file=sys.stderr)
+            print(query_search(conn, args.query, as_json,
+                               limit=args.limit))
         elif args.command in ("show", "explore"):
             if args.command == "show":
                 out = query_show(

@@ -33,7 +33,8 @@ def _index(tmp_path, source, name="m.py"):
 
 def _search_names(conn, query):
     return [row["name"] for row in
-            json.loads(core.query_search(conn, query, as_json=True))]
+            json.loads(core.query_search(
+                conn, query, as_json=True))["results"]]
 
 
 # ── core query_* text gate ───────────────────────────────────────────────
@@ -109,6 +110,9 @@ def test_search_bare_underscore_only_matches_underscores(tmp_path):
     conn = core.connect(db)
     try:
         assert _search_names(conn, "_") == ["under_score"]
+        # The total counts the same literal matches as the rows.
+        assert json.loads(core.query_search(
+            conn, "_", as_json=True))["total"] == 1
     finally:
         conn.close()
 
@@ -150,10 +154,10 @@ def test_search_fts_and_qualified_regressions(tmp_path):
         assert _search_names(conn, "compress") == ["compress_data"]
         qualified = json.loads(
             core.query_search(conn, "A.run", as_json=True))
-        assert [row["id"] for row in qualified] == ["m.py::A.run"]
+        assert [row["id"] for row in qualified["results"]] == ["m.py::A.run"]
         full = json.loads(
             core.query_search(conn, "m.py::A.run", as_json=True))
-        assert [row["id"] for row in full] == ["m.py::A.run"]
+        assert [row["id"] for row in full["results"]] == ["m.py::A.run"]
     finally:
         conn.close()
 
@@ -276,6 +280,7 @@ def test_mcp_rejects_bad_db_before_lookup(
 
 @pytest.mark.parametrize("limit", BAD_LIMIT)
 @pytest.mark.parametrize("tool,args", [
+    ("codegraph_search", {"query": "plain"}),
     ("codegraph_callers", {"symbol": "plain"}),
     ("codegraph_blast", {"target": "plain"}),
 ])
@@ -363,8 +368,7 @@ def test_mcp_unknown_args_still_ignored(tmp_path):
     # unknown/garbage extras never reach the query.
     for tool, args in [
             ("codegraph_search",
-             {"query": "plain", "db": db, "limit": "x",
-              "bogus": 123}),
+             {"query": "plain", "db": db, "bogus": 123}),
             ("codegraph_blast",
              {"target": "plain", "db": db, "force": "false"}),
             ("codegraph_stats", {"db": db, "limit": 0}),

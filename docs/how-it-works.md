@@ -340,15 +340,12 @@ the result reports `failed`/`complete: false`, the CLI exits
 nonzero (the MCP index tool returns `isError`), and the
 incompleteness is persisted in the DB so later queries surface
 it: `stats` JSON carries `complete`/`failed`, `show`/`callers`/
-`blast` JSON carries `index_complete`/`index_failed`
+`blast`/`search` JSON carries `index_complete`/`index_failed`
 (`null` = a DB that predates completeness tracking), and the
 text renderings (CLI text and the MCP search/callers/blast/
 stats tools) carry a warning line when incomplete
 (callers/blast/search/stats also when completeness is
-unknown). The one exception is
-`search --json`, whose stdout stays a bare list of symbol rows
-for compatibility; its completeness warning goes to stderr
-instead. An unreadable `go.mod` is not treated as an
+unknown). An unreadable `go.mod` is not treated as an
 absent one: Go cross-package edges are dropped rather than
 guessed by directory-suffix matching.
 

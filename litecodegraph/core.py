@@ -12889,6 +12889,8 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
 # full results unreachable.  Totals are always reported, so a capped
 # list is never silently partial.
 DEFAULT_RESULT_LIMIT = 200
+# Default cap for search output: one flat list of matches.
+DEFAULT_SEARCH_LIMIT = 30
 
 
 def _validate_limit(limit: int) -> None:
@@ -12907,43 +12909,41 @@ def _require_text(name: str, value: Any) -> None:
         raise ValueError(problem)
 
 
-def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
+def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False,
+                 limit: int = DEFAULT_SEARCH_LIMIT) -> str:
     _require_text("query", query)
-    # Completeness: the text rendering (CLI text and MCP) carries
-    # a warning line for a partial/unknown index.  The JSON
-    # rendering stays a bare list of symbol rows for compatibility
-    # — it has nowhere additive to put the fields without
-    # breaking list consumers — so the CLI prints the same
-    # warning to stderr for `search --json` instead.
-    warning = None if as_json else _completeness_warning(conn)
+    _validate_limit(limit)
+    # An explicit limit past SQLite's int64 range is valid ("no
+    # maximum") and must not raise OverflowError when bound.
+    bound = min(limit, 2 ** 63 - 1)
     cur = conn.cursor()
+    results: list = []
+    total = 0
     # Qualified name / full ID search resolves exactly (all candidates
     # when a partial qualified name is ambiguous), like show/callers.
     if "." in query or "::" in query:
-        matches = _resolve_symbol(conn, query)
-        if matches:
-            results = [(r[2], r[1], r[3], r[4], r[5], r[0]) for r in matches]
-            if as_json:
-                return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
-            lines = ([warning] if warning else []) + \
-                [f"Symbols matching '{query}':"]
-            for r in results:
-                qualified = r[5].partition("::")[2] or r[1]
-                lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
-            return "\n".join(lines)
+        matches, total = _resolve_symbol_bounded(conn, query, bound)
+        results = [(r[2], r[1], r[3], r[4], r[5], r[0]) for r in matches]
+
+    def fetch(source: str, param: str) -> tuple:
+        # The total is counted over the same source as the rows, so
+        # it always describes the path that answered.
+        count = cur.execute(f"SELECT COUNT(*) FROM {source}",
+                            (param,)).fetchone()[0]
+        rows = cur.execute(
+            "SELECT s.kind, s.name, s.file, s.line_start, s.line_end, s.id "
+            f"FROM {source} ORDER BY s.kind, s.name, s.id LIMIT ?",
+            (param, bound)).fetchall()
+        return rows, count
+
     # Use FTS5 when the index is populated; fall back to LIKE for short/odd queries
-    results = []
-    try:
-        cur.execute("""
-            SELECT s.kind, s.name, s.file, s.line_start, s.line_end, s.id
-            FROM symbols_fts f
-            JOIN symbols s ON s.rowid = f.rowid
-            WHERE f.name MATCH ? AND s.kind != 'file'
-            ORDER BY s.kind, s.name, s.id LIMIT 30
-        """, (query,))
-        results = cur.fetchall()
-    except sqlite3.OperationalError:
-        results = []
+    if not results:
+        try:
+            results, total = fetch(
+                "symbols_fts f JOIN symbols s ON s.rowid = f.rowid "
+                "WHERE f.name MATCH ? AND s.kind != 'file'", query)
+        except sqlite3.OperationalError:
+            pass
     if not results:
         # LIKE fallback: the query is literal text, never a
         # pattern — %, _ and \ must not widen the match
@@ -12952,22 +12952,29 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
         # _question_candidates.
         like = "%" + query.replace("\\", "\\\\") \
             .replace("%", "\\%").replace("_", "\\_") + "%"
-        cur.execute("""
-            SELECT kind, name, file, line_start, line_end, id FROM symbols
-            WHERE name LIKE ? ESCAPE '\\' AND kind != 'file'
-            ORDER BY kind, name, id LIMIT 30
-        """, (like,))
-        results = cur.fetchall()
+        results, total = fetch(
+            "symbols s WHERE s.name LIKE ? ESCAPE '\\' AND s.kind != 'file'",
+            like)
+    truncated = total > len(results)
     if as_json:
-        return json.dumps([{"kind":r[0],"name":r[1],"file":r[2],"line_start":r[3],"line_end":r[4],"id":r[5]} for r in results])
+        return json.dumps({
+            "query": query,
+            "results": [{"kind": r[0], "name": r[1], "file": r[2],
+                         "line_start": r[3], "line_end": r[4], "id": r[5]}
+                        for r in results],
+            "total": total, "truncated": truncated,
+            **_completeness_fields(conn)}, indent=2)
+    warning = _completeness_warning(conn)
+    lines = [warning] if warning else []
     if not results:
-        text = f"No symbols matching '{query}'."
-        return f"{warning}\n{text}" if warning else text
-    lines = ([warning] if warning else []) + \
-        [f"Symbols matching '{query}':"]
+        lines.append(f"No symbols matching '{query}'.")
+        return "\n".join(lines)
+    lines.append(f"Symbols matching '{query}':")
     for r in results:
         qualified = r[5].partition("::")[2] or r[1]
         lines.append(f"  {r[0]:8s}  {qualified:25s}  {r[2]}:{r[3]}")
+    if truncated:
+        lines.append(f"  (+ {total - len(results)} more)")
     return "\n".join(lines)
 
 

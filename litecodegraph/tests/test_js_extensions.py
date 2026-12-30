@@ -25,7 +25,7 @@ def test_index_js_extensions(tmp_path, ext, layout):
     })
     caller = "app" + ext + "::run"
     assert (caller, target + "::render", "calls", "app" + ext) in _all_edges(conn)
-    assert json.loads(query_search(conn, target + "::render", as_json=True))[0]["id"] == target + "::render"
+    assert json.loads(query_search(conn, target + "::render", as_json=True))["results"][0]["id"] == target + "::render"
     assert json.loads(query_callers(conn, target + "::render", as_json=True))["callers"][0]["callers"] == [caller]
     assert json.loads(query_blast(conn, target + "::render", hops=1, as_json=True))["hops"] == {"1": [caller]}
     assert detect_language(target) == "javascript"

@@ -1,6 +1,7 @@
-"""Limit contract (#75): callers/blast output is capped per matched
-symbol / per hop (default 200), always with exact total + truncated
-in JSON and a (+ N more) line in text — never silently partial."""
+"""Limit contract (#75, #82): callers/blast output is capped per matched
+symbol / per hop (default 200) and search output as one list (default
+30), always with exact total + truncated in JSON and a (+ N more) line
+in text — never silently partial."""
 
 import json
 import sys
@@ -107,11 +108,14 @@ def test_core_rejects_invalid_limit(tmp_path, limit):
         with pytest.raises(ValueError,
                            match="limit must be an integer of at least 1"):
             core.query_blast(conn, "target", limit=limit)
+        with pytest.raises(ValueError,
+                           match="limit must be an integer of at least 1"):
+            core.query_search(conn, "target", limit=limit)
     finally:
         conn.close()
 
 
-@pytest.mark.parametrize("command", ["callers", "blast"])
+@pytest.mark.parametrize("command", ["callers", "blast", "search"])
 @pytest.mark.parametrize("limit", ["0", "-1"])
 def test_cli_rejects_invalid_limit(tmp_path, monkeypatch, capsys,
                                    command, limit):
@@ -142,6 +146,7 @@ def test_cli_rejects_non_integer_limit(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("tool,args", [
     ("codegraph_callers", {"symbol": "target"}),
     ("codegraph_blast", {"target": "target"}),
+    ("codegraph_search", {"query": "target"}),
 ])
 @pytest.mark.parametrize("limit", [0, -1, "2", 1.5, True, None])
 def test_mcp_rejects_invalid_limit(tmp_path, tool, args, limit):
@@ -175,6 +180,108 @@ def test_cli_and_mcp_happy_path_limit(tmp_path, monkeypatch, capsys):
         message, is_error = mcp._handle_tool(
             tool, {**args, "db": db, "limit": 1})
         assert not is_error and "(+ 4 more)" in message
+
+
+def _same_named(tmp_path, n=35):
+    """n methods named run, one per class, plus n helper_NN functions."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    lines = []
+    for i in range(n):
+        lines += [f"class C{i:02d}:", "    def run(self): pass",
+                  f"def helper_{i:02d}(): pass"]
+    (root / "m.py").write_text("\n".join(lines) + "\n")
+    db = str(tmp_path / "t.db")
+    core.index_project(str(root), db, force=True)
+    return db, core.connect(db)
+
+
+# "run" is an FTS token of every method; "elper" is a token of nothing,
+# so only the LIKE fallback finds the helpers.
+@pytest.mark.parametrize("query,first", [
+    ("run", "m.py::C00.run"),
+    ("elper", "m.py::helper_00"),
+])
+def test_search_limit_contract(tmp_path, query, first):
+    db, conn = _same_named(tmp_path)
+    try:
+        default = json.loads(core.query_search(conn, query, as_json=True))
+        assert default["query"] == query
+        assert len(default["results"]) == 30
+        assert default["total"] == 35 and default["truncated"] is True
+        assert default["index_complete"] is True
+        assert "(+ 5 more)" in core.query_search(conn, query)
+        capped = json.loads(core.query_search(
+            conn, query, as_json=True, limit=2))
+        assert capped["results"] == default["results"][:2]
+        assert capped["results"][0]["id"] == first
+        assert capped["total"] == 35 and capped["truncated"] is True
+        text = core.query_search(conn, query, limit=2)
+        assert text.count("m.py:") == 2 and "(+ 33 more)" in text
+        for limit in (35, 200, 2 ** 63):
+            full = json.loads(core.query_search(
+                conn, query, as_json=True, limit=limit))
+            assert len(full["results"]) == full["total"] == 35
+            assert full["truncated"] is False
+            assert "(+" not in core.query_search(conn, query, limit=limit)
+    finally:
+        conn.close()
+
+
+def test_search_limit_contract_qualified(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    for i in range(35):
+        (root / f"m{i:02d}.py").write_text(
+            "class A:\n    def run(self): pass\n")
+    db = str(tmp_path / "t.db")
+    core.index_project(str(root), db, force=True)
+    conn = core.connect(db)
+    try:
+        default = json.loads(core.query_search(conn, "A.run", as_json=True))
+        assert [r["id"] for r in default["results"]] \
+            == [f"m{i:02d}.py::A.run" for i in range(30)]
+        assert default["total"] == 35 and default["truncated"] is True
+        assert "(+ 5 more)" in core.query_search(conn, "A.run")
+        full = json.loads(core.query_search(
+            conn, "A.run", as_json=True, limit=2 ** 63))
+        assert len(full["results"]) == full["total"] == 35
+        assert full["truncated"] is False
+        one = json.loads(core.query_search(
+            conn, "m03.py::A.run", as_json=True, limit=1))
+        assert one["total"] == 1 and one["truncated"] is False
+    finally:
+        conn.close()
+
+
+def test_search_without_match_keeps_the_shape(tmp_path):
+    db, conn = _fanin(tmp_path, n=1)
+    try:
+        for query in ("zzzz", "zz.zz", '"'):
+            none = json.loads(core.query_search(conn, query, as_json=True))
+            assert none["results"] == [] and none["total"] == 0
+            assert none["truncated"] is False
+            assert core.query_search(conn, query) \
+                == f"No symbols matching '{query}'."
+    finally:
+        conn.close()
+
+
+def test_search_limit_cli_and_mcp(tmp_path, monkeypatch, capsys):
+    db, conn = _same_named(tmp_path)
+    conn.close()
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "search", "run", "--db", db, "--limit", "1", "--json"])
+    cli.main()
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["results"]) == 1
+    assert result["total"] == 35 and result["truncated"] is True
+    message, is_error = mcp._handle_tool(
+        "codegraph_search", {"query": "run", "db": db, "limit": 1})
+    assert not is_error and "(+ 34 more)" in message
+    message, is_error = mcp._handle_tool(
+        "codegraph_search", {"query": "run", "db": db})
+    assert not is_error and "(+ 5 more)" in message
 
 
 def test_huge_limit_is_valid(tmp_path, monkeypatch, capsys):

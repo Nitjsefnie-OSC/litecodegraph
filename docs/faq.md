@@ -94,17 +94,13 @@ graph: `stats` JSON carries `complete: false`/`failed`, and
 `show`/`explore` JSON carries it in the envelope's `index` block
 (`failed` there is a bounded sample with `failed_count`/
 `failed_truncated`; `show` keeps the `index_complete` alias),
-`callers`/`blast`
+`callers`/`blast`/`search`
 JSON carries `index_complete: false`/
 `index_failed` (`null` means a DB that predates completeness
 tracking). The text renderings — CLI text and the MCP
 search/callers/blast/stats tools — carry a warning line when
 incomplete (callers/blast/search/stats also when completeness
-is unknown). The
-one exception is `search --json`: its stdout stays a bare list
-of symbol rows for compatibility, so it cannot carry the fields
-in-band; the CLI prints the completeness warning to stderr
-instead, and `stats --json` is the in-band check. `show`
+is unknown). `show`
 likewise reports an explicit `source_status` (`fresh`, `modified`, `missing`, `unreadable`,
 `outside_project`, `unverified`) and withholds source that is not
 verified fresh.
