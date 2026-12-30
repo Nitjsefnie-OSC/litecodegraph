@@ -11618,10 +11618,11 @@ def _revalidate_stored_edges(cur) -> tuple:
     destroys another file's facts.  An unresolved row is promoted
     back to an edge only when it is eligible on all three counts:
     reason missing_module/missing_symbol, candidate provenance
-    (promotable=1: the raw_target was emitted as a concrete
-    candidate symbol ID, not a spelling), and that exact symbol
-    (in the file its ID names) plus from_id now exist — so a
-    target appearing later resolves even when dependency
+    (promotable truthy, normally stored as 1: the raw_target was
+    emitted as a concrete candidate symbol ID, not a spelling),
+    and that exact symbol (in the file its ID names) plus from_id
+    now exist — so a target appearing later resolves even when
+    dependency
     invalidation did not re-extract the owner, while an
     external/ambiguous/unknown_receiver/incomplete_index row
     never promotes by raw-spelling coincidence with a symbol ID.
@@ -11980,27 +11981,42 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
 
     # No-op short-circuit: every current file hash-verified equal
     # to its stored row, nothing deleted, nothing failed to read,
-    # and the stored graph is exactly current — same ID/resolver
+    # and the stored markers are exactly current — same ID/resolver
     # versions, root and config fingerprint, persisted complete
-    # with no failures, a valid stored generation, an FTS index
-    # in step with the symbols table, and stored edges that
-    # revalidation would leave untouched (no dangling edge, no
-    # promotable unresolved row whose target now exists — a
-    # crafted or legacy DB can hold either even when every file
-    # is unchanged).  Then the stored
-    # graph already is the graph this run would publish, so skip
-    # staging, resolution, edge revalidation, the FTS rebuild and
-    # the generation hash; publish only metadata (fresh
-    # indexed_at, the current git boundary — provenance, not a
-    # gate condition, so a git/fallback flip is still a no-op —
-    # any deps/reexports backfill, and stat drift) in one
-    # transaction and return the stored generation unchanged, so
-    # show/explore cursors stay valid.  Anything less exact —
-    # a deleted/renamed/newly-ignored file, a failed read or
-    # walk, a config/resolver/ID change, a legacy DB missing a
-    # marker, FTS desync, an incomplete index becoming complete,
-    # an empty project not yet stamped — falls through to the
-    # full path below, which repairs and re-stamps it.
+    # with no failures, a well-shaped stored generation, FTS rows
+    # exactly matching symbols (rowid plus name/file/kind, checked
+    # in both directions, so same-count FTS corruption is still
+    # desync), and stored edges that revalidation would leave
+    # untouched (no dangling edge, no promotable unresolved row
+    # whose target now exists — a crafted or legacy DB can hold
+    # either even when every file is unchanged).  The promotable
+    # predicate mirrors revalidation's Python truthiness
+    # (`not promotable`: NULL/0 skip, any nonzero promotes), and
+    # the target-file expression mirrors str.partition("::")[0]
+    # (the whole string when there is no "::").
+    # "Exactly current" is a claim about those markers and checks,
+    # not forgery-proofing: the stored generation is shape-checked
+    # only and, with the other meta markers, is trusted as stored
+    # rather than recomputed against the graph (recomputing it
+    # would hash every stored row and defeat the short-circuit),
+    # so a crafted or corrupt DB whose generation/meta do not
+    # match its graph can still no-op and keep echoing them.
+    # `--force` is the repair for a DB not trusted that far: it
+    # rebuilds the graph and re-stamps the metadata.  Within that
+    # trust, the stored graph is taken to be the graph this run
+    # would publish, so skip staging, resolution, edge
+    # revalidation, the FTS rebuild and the generation hash;
+    # publish only metadata (fresh indexed_at, the current git
+    # boundary — provenance, not a gate condition, so a
+    # git/fallback flip is still a no-op — any deps/reexports
+    # backfill, and stat drift) in one transaction and return the
+    # stored generation unchanged, so show/explore cursors stay
+    # valid.  Anything less exact — a deleted/renamed/newly-ignored
+    # file, a failed read or walk, a config/resolver/ID change, a
+    # legacy DB missing a marker, FTS desync, an incomplete index
+    # becoming complete, an empty project not yet stamped — falls
+    # through to the full path below, which repairs and re-stamps
+    # it.
     if (not force and not to_reindex and not deleted_paths
             and not failed_reads
             and meta.get("id_version") == ID_VERSION
@@ -12011,10 +12027,20 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
             and meta.get("index_failed") == "[]"
             and (stored_generation := _index_generation(conn))
             is not None
-            and cur.execute(
-                "SELECT COUNT(*) FROM symbols_fts").fetchone()[0]
-            == cur.execute(
-                "SELECT COUNT(*) FROM symbols").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM symbols s "
+                "LEFT JOIN symbols_fts f ON f.rowid = s.rowid "
+                "WHERE f.rowid IS NULL "
+                "OR f.name IS NOT s.name "
+                "OR f.file IS NOT s.file "
+                "OR f.kind IS NOT s.kind)").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM symbols_fts f "
+                "LEFT JOIN symbols s ON s.rowid = f.rowid "
+                "WHERE s.rowid IS NULL "
+                "OR f.name IS NOT s.name "
+                "OR f.file IS NOT s.file "
+                "OR f.kind IS NOT s.kind)").fetchone()[0]
             and not cur.execute(
                 "SELECT EXISTS(SELECT 1 FROM edges e "
                 "LEFT JOIN symbols f ON f.id = e.from_id "
@@ -12025,10 +12051,14 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
                 "JOIN symbols f ON f.id = u.from_id "
                 "JOIN symbols t ON t.id = u.raw_target "
                 "JOIN files tf ON tf.path = t.file "
-                "WHERE u.promotable = 1 "
+                "WHERE u.promotable IS NOT NULL "
+                "AND u.promotable <> 0 "
                 "AND u.reason IN (?, ?) "
-                "AND t.file = substr(u.raw_target, 1, "
-                "instr(u.raw_target, '::') - 1))",
+                "AND t.file = CASE "
+                "WHEN instr(u.raw_target, '::') > 0 "
+                "THEN substr(u.raw_target, 1, "
+                "instr(u.raw_target, '::') - 1) "
+                "ELSE u.raw_target END)",
                 _PROMOTABLE_REASONS).fetchone()[0]):
         unresolved_total = cur.execute(
             "SELECT COUNT(*) FROM unresolved_edges").fetchone()[0]

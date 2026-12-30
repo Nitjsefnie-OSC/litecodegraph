@@ -1,11 +1,15 @@
 """No-op index short-circuit: a reindex where every file
-hash-verifies unchanged and the stored graph is exactly current
-publishes metadata only — no staging, resolution, edge
+hash-verifies unchanged and the stored markers are exactly
+current publishes metadata only — no staging, resolution, edge
 revalidation, FTS rebuild, or generation recomputation — and
 returns the stored generation so cursors stay valid.  Anything
 less exact falls through to the full path, which repairs and
 re-stamps the DB.  mtime/size are never trusted without the
-content hash, in either direction.
+content hash, in either direction.  "Exactly current" covers
+the markers and gate checks, not forgery-proofing: the stored
+generation/meta are trusted as stored (the generation is
+shape-checked only, never recomputed on this path), and
+--force is the repair for a crafted/corrupt DB.
 """
 
 import json
@@ -318,6 +322,31 @@ def test_fts_desync_repaired_by_full_path(tmp_path, monkeypatch):
     assert fts == symbols > 0
 
 
+@pytest.mark.parametrize("column", ["name", "file", "kind"])
+def test_fts_same_count_corruption_repaired_by_full_path(
+        tmp_path, monkeypatch, column):
+    # Same FTS row count, wrong content: a count-only gate would
+    # no-op and leave search serving the corrupt row.  The gate
+    # must compare rowid + name/file/kind against symbols.
+    root, db = _project(tmp_path)
+    first = index_project(str(root), str(db))
+    row = ("SELECT name, file, kind FROM symbols_fts WHERE rowid = "
+           "(SELECT rowid FROM symbols WHERE id = 'a.py::a')")
+    original = _query(db, row)
+    assert original and original[0][0] == "a"
+    _sql(db, f"UPDATE symbols_fts SET {column} = 'corrupt' "
+             "WHERE rowid = (SELECT rowid FROM symbols "
+             "WHERE id = 'a.py::a')")
+    (fts,), = _query(db, "SELECT COUNT(*) FROM symbols_fts")
+    (symbols,), = _query(db, "SELECT COUNT(*) FROM symbols")
+    assert fts == symbols > 0  # corruption kept the count equal
+    calls = _spy_generation(monkeypatch)
+    second = index_project(str(root), str(db))
+    assert calls
+    assert second["generation"] == first["generation"]
+    assert _query(db, row) == original
+
+
 def test_incomplete_index_becoming_complete_takes_full_path(
         tmp_path, monkeypatch):
     root, db = _project(tmp_path)
@@ -407,6 +436,54 @@ def test_stored_rows_needing_revalidation_take_full_path(
     assert demoted["edges_demoted"] == 1
     assert not _query(
         db, "SELECT 1 FROM edges WHERE to_id = 'a.py::nope'")
+
+
+def test_promotable_two_revalidation_identity(
+        tmp_path, monkeypatch):
+    # Revalidation promotes on Python truthiness (`not
+    # promotable`), so promotable=2 promotes there; a gate
+    # checking promotable = 1 would wrongly no-op past it.
+    root, db = _project(tmp_path)
+    index_project(str(root), str(db))
+    _sql(db, "INSERT INTO unresolved_edges (from_id, raw_target, "
+             "kind, reason, owner_file, promotable) VALUES "
+             "('b.py::b', 'a.py::a', 'extends', 'missing_symbol', "
+             "'b.py', 2)")
+    calls = _spy_generation(monkeypatch)
+    promoted = index_project(str(root), str(db))
+    assert calls
+    assert promoted["unresolved_promoted"] == 1
+    assert ("b.py::b", "a.py::a", "extends", "b.py") in _query(
+        db, "SELECT from_id, to_id, kind, owner_file FROM edges")
+
+
+def test_no_colon_raw_target_revalidation_identity(
+        tmp_path, monkeypatch):
+    # Revalidation compares the target's file with
+    # raw_target.partition("::")[0] — the whole string when there
+    # is no "::".  A substr(..., instr(...) - 1) gate yields ''
+    # instead and would wrongly no-op past this crafted row,
+    # whose target symbol ID is exactly its file path.
+    root, db = _project(tmp_path)
+    index_project(str(root), str(db))
+    _sql(db, "INSERT INTO symbols (id, name, kind, file, "
+             "line_start, line_end) VALUES "
+             "('a.py', 'a', 'module', 'a.py', 1, 1)")
+    # Keep FTS exactly in step, so only the revalidation-identity
+    # check can catch this row.
+    _sql(db, "INSERT INTO symbols_fts(rowid, name, file, kind) "
+             "SELECT rowid, name, file, kind FROM symbols "
+             "WHERE id = 'a.py'")
+    _sql(db, "INSERT INTO unresolved_edges (from_id, raw_target, "
+             "kind, reason, owner_file, promotable) VALUES "
+             "('b.py::b', 'a.py', 'extends', 'missing_symbol', "
+             "'b.py', 1)")
+    calls = _spy_generation(monkeypatch)
+    promoted = index_project(str(root), str(db))
+    assert calls
+    assert promoted["unresolved_promoted"] == 1
+    assert ("b.py::b", "a.py", "extends", "b.py") in _query(
+        db, "SELECT from_id, to_id, kind, owner_file FROM edges")
 
 
 def test_empty_project_stamps_once_then_noops(tmp_path, monkeypatch):
