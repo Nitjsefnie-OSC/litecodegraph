@@ -12588,13 +12588,13 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
             "SELECT COUNT(DISTINCT e.from_id) FROM edges e "
             "WHERE e.to_id = ? AND e.kind = 'calls'",
             (sym_id,)).fetchone()[0]
+        # Bind min(limit, total): an explicit limit past SQLite's
+        # int64 range is valid ("no maximum") and must not raise
+        # OverflowError; showing `total` rows is the same result.
         cur.execute("""
             SELECT DISTINCT e.from_id FROM edges e
             WHERE e.to_id = ? AND e.kind = 'calls'
             ORDER BY e.from_id LIMIT ?
-        # Bind min(limit, total): an explicit limit past SQLite's
-        # int64 range is valid ("no maximum") and must not raise
-        # OverflowError; showing `total` rows is the same result.
         """, (sym_id, min(limit, total)))
         # JSON carries canonical full IDs; only the text
         # rendering shortens them for display.
