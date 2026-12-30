@@ -115,8 +115,8 @@ the exact unresolved cases: [docs/languages.md](docs/languages.md).
 
 ```bash
 codegraph index <dir> [--db PATH] [--force] [--json] [--import-map FILE]
-codegraph callers <symbol> [--db PATH] [--json]
-codegraph blast <target> [--hops N] [--db PATH] [--json]   # N >= 1, default 2 hops
+codegraph callers <symbol> [--limit N] [--db PATH] [--json]
+codegraph blast <target> [--hops N] [--limit N] [--db PATH] [--json]   # hops N >= 1, default 2
 codegraph search <query> [--db PATH] [--json]
 codegraph show <symbol> [--db PATH] [--json] [--max-chars N] [--limit N] [--max-source-lines N] [--no-source] [--cursor C]
 codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--max-symbols N] [--max-roots N] [--source none|root] [--max-source-lines N] [--cursor C] [--db PATH] [--json | --format mermaid]
@@ -158,7 +158,14 @@ A `%% Results truncated` comment lists any limits reached.
 Symbols can be named three ways — bare (`run`), qualified (`A.run`), or
 full ID (`mod.py::A.run`). An ambiguous bare name is never silently
 narrowed to one symbol: candidates are reported, and `callers` lists
-callers separately per candidate. How DB binding and qualified IDs work:
+callers separately per candidate. `callers`/`blast` output is capped
+at 200 shown per matched symbol / per hop by default (`--limit N`,
+at least 1, no maximum; shown items are the lexicographically first
+full IDs): JSON always reports exact `total`/`truncated` (plus
+per-candidate totals and blast `hop_totals`; the callers top-level
+`total` sums over candidates), and text adds a `(+ N more)` line —
+a capped list is never silently partial. Error results (missing or
+ambiguous target) carry no list and keep their existing payload. How DB binding and qualified IDs work:
 [docs/how-it-works.md](docs/how-it-works.md).
 
 Requires Python 3.9+. `tree-sitter` and the language grammars install

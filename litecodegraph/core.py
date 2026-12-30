@@ -12481,6 +12481,19 @@ def _read_source(db_conn: sqlite3.Connection, sym_id: str, project_root: str = N
 
 # ── Query functions ────────────────────────────────────────────────────────────
 
+# Default cap for callers/blast output, per matched symbol (callers)
+# or per hop (blast).  There is deliberately no maximum: these tools
+# have no cursor/pagination, so capping an explicit limit would make
+# full results unreachable.  Totals are always reported, so a capped
+# list is never silently partial.
+DEFAULT_RESULT_LIMIT = 200
+
+
+def _validate_limit(limit: int) -> None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be an integer of at least 1")
+
+
 def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) -> str:
     # Completeness: the text rendering (CLI text and MCP) carries
     # a warning line for a partial/unknown index.  The JSON
@@ -12538,7 +12551,9 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
 
 
 def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
+                  limit: int = DEFAULT_RESULT_LIMIT,
                   *, raise_on_missing: bool = False) -> str:
+    _validate_limit(limit)
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
@@ -12551,7 +12566,8 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
         if raise_on_missing:
             raise LookupError(text)
         return text
-    out: dict[str, Any] = {"symbol": symbol, "callers": []}
+    out: dict[str, Any] = {"symbol": symbol, "callers": [],
+                           "total": 0, "truncated": False}
     text_lines = []
     if len(matches) > 1:
         # Ambiguity is reported, with callers kept separate per candidate
@@ -12563,20 +12579,41 @@ def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
         text_lines.append("")
     for sym in matches:
         sym_id, file, ls = sym[0], sym[3], sym[4]
+        # Exact total plus a bounded fetch: DISTINCT is
+        # load-bearing (the edges key includes owner_file), and
+        # ORDER BY from_id matches the previous Python sorted()
+        # order, so the shown callers are the lexicographically
+        # first `limit` full IDs — deterministic, not ranked.
+        total = cur.execute(
+            "SELECT COUNT(DISTINCT e.from_id) FROM edges e "
+            "WHERE e.to_id = ? AND e.kind = 'calls'",
+            (sym_id,)).fetchone()[0]
+        # Bind min(limit, total): an explicit limit past SQLite's
+        # int64 range is valid ("no maximum") and must not raise
+        # OverflowError; showing `total` rows is the same result.
         cur.execute("""
             SELECT DISTINCT e.from_id FROM edges e
             WHERE e.to_id = ? AND e.kind = 'calls'
-        """, (sym_id,))
+            ORDER BY e.from_id LIMIT ?
+        """, (sym_id, min(limit, total)))
         # JSON carries canonical full IDs; only the text
         # rendering shortens them for display.
-        caller_ids = sorted(r[0] for r in cur.fetchall())
+        caller_ids = [r[0] for r in cur.fetchall()]
         callers = [_fmt_caller(c) for c in caller_ids]
-        out["callers"].append({"id": sym_id, "file": file, "line_start": ls, "callers": caller_ids})
+        entry = {"id": sym_id, "file": file, "line_start": ls,
+                 "callers": caller_ids, "total": total,
+                 "truncated": total > len(caller_ids)}
+        out["callers"].append(entry)
+        out["total"] += total
+        out["truncated"] = out["truncated"] or entry["truncated"]
         text_lines.append(f"{sym_id} ({file}:{ls})")
         if callers:
             text_lines.append("  Called by:")
             for c in callers:
                 text_lines.append(f"    - {c}")
+            if entry["truncated"]:
+                text_lines.append(
+                    f"    (+ {total - len(caller_ids)} more)")
         else:
             text_lines.append("  No callers found.")
         text_lines.append("")
@@ -12595,8 +12632,10 @@ def _validate_blast_hops(hops: int) -> None:
 
 
 def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,
-                as_json: bool = False, *, raise_on_missing: bool = False) -> str:
+                as_json: bool = False, limit: int = DEFAULT_RESULT_LIMIT,
+                *, raise_on_missing: bool = False) -> str:
     _validate_blast_hops(hops)
+    _validate_limit(limit)
     cur = conn.cursor()
     matches = _resolve_symbol(conn, target)
     if len(matches) > 1:
@@ -12639,7 +12678,9 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,
         target_file = target
 
     out: dict[str, Any] = {"target": target_id, "file": target_file,
-                           "seed_ids": seed_ids, "hops": {}}
+                           "seed_ids": seed_ids, "hops": {},
+                           "hop_totals": {}, "total": 0,
+                           "truncated": False}
     text_lines = [f"Blast radius for: {target_id}"]
     if len(seed_ids) > 1:
         text_lines.append(
@@ -12665,11 +12706,21 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,
             found.update(r[0] for r in cur.fetchall())
         callers = sorted(found - visited)
         visited.update(callers)
+        # Cap only what is shown, never the frontier: deeper-hop
+        # totals must be computed from the full caller set.
+        shown = callers[:limit]
         # Canonical full IDs in JSON; text shortens for display.
-        out["hops"][str(hop)] = callers
+        out["hops"][str(hop)] = shown
+        out["hop_totals"][str(hop)] = len(callers)
+        out["total"] += len(callers)
+        out["truncated"] = (out["truncated"]
+                            or len(callers) > len(shown))
         text_lines.append(f"  {hop}-hop ({len(callers)}):")
-        for cid in callers:
+        for cid in shown:
             text_lines.append(f"    - {_fmt_caller(cid)}")
+        if len(callers) > len(shown):
+            text_lines.append(
+                f"    (+ {len(callers) - len(shown)} more)")
         if not callers:
             text_lines.append(f"  {hop}-hop: (none)")
             break

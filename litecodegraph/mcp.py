@@ -32,6 +32,8 @@ from litecodegraph.core import (
     query_blast,
     query_search,
     query_stats,
+    DEFAULT_RESULT_LIMIT,
+    _validate_limit,
     context_show,
     context_explore,
     _check_text,
@@ -101,18 +103,24 @@ TOOLS = [
         "index is incomplete or its completeness is unknown. "
         "Accepts a bare name, "
         "a qualified name ('Class.method'), or a full ID ('file.py::Class.method'); "
-        "an ambiguous bare name reports all candidates with callers per candidate.",
+        "an ambiguous bare name reports all candidates with callers per candidate. "
+        "Output is capped per matched symbol (default 200); truncated "
+        "output ends with a (+ N more) line, never silently partial.",
         {"symbol": {"type": "string", "description": "Symbol name, qualified name, or full ID", "required": True},
+         "limit": {"type": "integer", "minimum": 1, "description": "Max callers shown per matched symbol (at least 1, default 200)"},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
         "codegraph_blast",
         "N-hop blast radius: which symbols are affected by changes to a symbol. "
         "Warns when the index is incomplete or its completeness is unknown. "
-        "An ambiguous bare name reports candidates instead of picking one.",
+        "An ambiguous bare name reports candidates instead of picking one. "
+        "Output is capped per hop (default 200); truncated output ends "
+        "with a (+ N more) line, never silently partial.",
         {"target": {"type": "string", "description": "Symbol (bare, qualified, or full ID) or file path", "required": True},
          "hops": {"type": "integer", "minimum": 1,
                   "description": "Max hops (at least 1, default 2)"},
+         "limit": {"type": "integer", "minimum": 1, "description": "Max affected symbols shown per hop (at least 1, default 200)"},
          "db": {"type": "string", "description": "DB path (default: DB bound to the server cwd or a parent directory; never another project's DB)"}},
     ),
     _tool_schema(
@@ -248,6 +256,16 @@ def _handle_tool(name: str, args: dict) -> str:
             conn.close()
         return _dumps(env), not env["ok"]
 
+    # Validate limit before the DB lookup, like show/explore
+    # validate their arguments up front.  An explicit null/0 is
+    # rejected, never silently defaulted.
+    if name in ("codegraph_callers", "codegraph_blast") \
+            and "limit" in args:
+        try:
+            _validate_limit(args["limit"])
+        except ValueError as e:
+            return f"ERROR: {e}", True
+
     # For query tools, resolve the db
     try:
         resolved = _find_db(db_path)
@@ -261,10 +279,15 @@ def _handle_tool(name: str, args: dict) -> str:
         if name == "codegraph_search":
             return query_search(conn, args["query"]), False
         if name == "codegraph_callers":
-            return query_callers(conn, args["symbol"], raise_on_missing=True), False
+            return query_callers(
+                conn, args["symbol"],
+                limit=args.get("limit", DEFAULT_RESULT_LIMIT),
+                raise_on_missing=True), False
         if name == "codegraph_blast":
-            return query_blast(conn, args["target"], hops=args.get("hops", 2),
-                               raise_on_missing=True), False
+            return query_blast(
+                conn, args["target"], hops=args.get("hops", 2),
+                limit=args.get("limit", DEFAULT_RESULT_LIMIT),
+                raise_on_missing=True), False
         if name == "codegraph_stats":
             return query_stats(conn), False
     except Exception as e:

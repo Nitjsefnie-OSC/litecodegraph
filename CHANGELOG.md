@@ -6,6 +6,11 @@ All notable changes to litecodegraph. Format follows
 ## Unreleased
 
 ### Changed
+- `callers`/`blast` output is now capped at 200 shown per matched symbol /
+  per hop by default (`--limit` CLI, `limit` MCP, at least 1, no maximum).
+  JSON always reports exact `total`/`truncated` (plus per-candidate totals
+  and blast `hop_totals`); text adds a `(+ N more)` line. Nothing is
+  silently dropped.
 - Rust bare calls through wildcard imports now resolve to a unique local
   function. Competing targets stay unresolved. Existing indexes rebuild once.
 - **Index visibility:** exclude Python virtual environments (detected by

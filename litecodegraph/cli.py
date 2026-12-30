@@ -25,11 +25,13 @@ from litecodegraph.core import (
     query_explore,
     query_stats,
     export_graph,
+    DEFAULT_RESULT_LIMIT,
     watch_project,
     diff_indexes,
     load_import_map,
     _find_db_bound,
     _validate_blast_hops,
+    _validate_limit,
     _git_boundary_note,
     _completeness_warning,
     _check_text,
@@ -118,6 +120,10 @@ def main():
     # callers
     p = sub.add_parser("callers", help="Who calls a symbol? (bare, Class.method, or file::Class.method)")
     p.add_argument("symbol", help="Bare name, qualified name, or full symbol ID")
+    p.add_argument("--limit", type=int, default=DEFAULT_RESULT_LIMIT,
+                   help="Max callers shown per matched symbol (at least 1, "
+                        "default 200); JSON reports total/truncated, text "
+                        "adds a (+ N more) line")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
@@ -125,6 +131,10 @@ def main():
     p = sub.add_parser("blast", help="N-hop blast radius (ambiguous names report candidates)")
     p.add_argument("target", help="Bare name, qualified name, full symbol ID, or file path")
     p.add_argument("--hops", type=int, default=2, help="Max hops (at least 1, default 2)")
+    p.add_argument("--limit", type=int, default=DEFAULT_RESULT_LIMIT,
+                   help="Max affected symbols shown per hop (at least 1, "
+                        "default 200); JSON reports total/truncated, text "
+                        "adds a (+ N more) line")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
@@ -308,6 +318,11 @@ def main():
         return
 
     # ── query commands ──
+    if args.command in ("callers", "blast"):
+        try:
+            _validate_limit(args.limit)
+        except ValueError as e:
+            _fail(e)
     if args.command == "blast":
         try:
             _validate_blast_hops(args.hops)
@@ -353,9 +368,11 @@ def main():
 
     try:
         if args.command == "callers":
-            print(query_callers(conn, args.symbol, as_json))
+            print(query_callers(conn, args.symbol, as_json,
+                                limit=args.limit))
         elif args.command == "blast":
-            print(query_blast(conn, args.target, hops=args.hops, as_json=as_json))
+            print(query_blast(conn, args.target, hops=args.hops,
+                              as_json=as_json, limit=args.limit))
         elif args.command == "search":
             print(query_search(conn, args.query, as_json))
             if as_json:
