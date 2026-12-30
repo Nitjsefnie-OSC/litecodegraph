@@ -305,10 +305,12 @@ trivia such as a comment between `from` and the specifier
 cannot hide a facade's dependency on its target. When every file
 hash-verifies unchanged and the stored index is exactly current
 (ID/resolver versions, project root, config fingerprint,
-persisted completeness, a valid generation, and the FTS index in
-step with the symbols table), the run short-circuits as a no-op:
-it publishes only metadata (fresh `indexed_at`, the current
-git-boundary mode, any dependency backfill or mtime/size drift),
+persisted completeness, a valid generation, the FTS index in
+step with the symbols table, and no stored edge/unresolved row
+that revalidation would demote or promote), the run
+short-circuits as a no-op: it publishes only metadata (fresh
+`indexed_at`, the current git-boundary mode, any dependency
+backfill or mtime/size drift),
 keeps the stored generation so show/explore cursors stay valid,
 and skips staging, resolution, edge revalidation and the FTS
 rebuild, while anything less exact — a deleted, renamed or

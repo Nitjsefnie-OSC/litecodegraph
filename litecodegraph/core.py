@@ -11982,8 +11982,12 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # to its stored row, nothing deleted, nothing failed to read,
     # and the stored graph is exactly current — same ID/resolver
     # versions, root and config fingerprint, persisted complete
-    # with no failures, a valid stored generation, and an FTS
-    # index in step with the symbols table.  Then the stored
+    # with no failures, a valid stored generation, an FTS index
+    # in step with the symbols table, and stored edges that
+    # revalidation would leave untouched (no dangling edge, no
+    # promotable unresolved row whose target now exists — a
+    # crafted or legacy DB can hold either even when every file
+    # is unchanged).  Then the stored
     # graph already is the graph this run would publish, so skip
     # staging, resolution, edge revalidation, the FTS rebuild and
     # the generation hash; publish only metadata (fresh
@@ -12010,7 +12014,22 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
             and cur.execute(
                 "SELECT COUNT(*) FROM symbols_fts").fetchone()[0]
             == cur.execute(
-                "SELECT COUNT(*) FROM symbols").fetchone()[0]):
+                "SELECT COUNT(*) FROM symbols").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM edges e "
+                "LEFT JOIN symbols f ON f.id = e.from_id "
+                "LEFT JOIN symbols t ON t.id = e.to_id "
+                "WHERE f.id IS NULL OR t.id IS NULL)").fetchone()[0]
+            and not cur.execute(
+                "SELECT EXISTS(SELECT 1 FROM unresolved_edges u "
+                "JOIN symbols f ON f.id = u.from_id "
+                "JOIN symbols t ON t.id = u.raw_target "
+                "JOIN files tf ON tf.path = t.file "
+                "WHERE u.promotable = 1 "
+                "AND u.reason IN (?, ?) "
+                "AND t.file = substr(u.raw_target, 1, "
+                "instr(u.raw_target, '::') - 1))",
+                _PROMOTABLE_REASONS).fetchone()[0]):
         unresolved_total = cur.execute(
             "SELECT COUNT(*) FROM unresolved_edges").fetchone()[0]
         indexed_at = time.strftime(

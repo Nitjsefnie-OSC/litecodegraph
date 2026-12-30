@@ -382,6 +382,33 @@ def test_outside_symlink_skipped_then_indexed_file_replaced(
     assert not _query(db, "SELECT id FROM symbols")
 
 
+def test_stored_rows_needing_revalidation_take_full_path(
+        tmp_path, monkeypatch):
+    # A crafted/legacy DB can hold a promotable unresolved row
+    # whose target exists (or a dangling edge) even when every
+    # file is unchanged: revalidation would not be identity, so
+    # the gate must fall through and let it run.
+    root, db = _project(tmp_path)
+    index_project(str(root), str(db))
+    _sql(db, "INSERT INTO unresolved_edges (from_id, raw_target, "
+             "kind, reason, owner_file, promotable) VALUES "
+             "('b.py::b', 'a.py::a', 'extends', 'missing_symbol', "
+             "'b.py', 1)")
+    calls = _spy_generation(monkeypatch)
+    promoted = index_project(str(root), str(db))
+    assert calls
+    assert promoted["unresolved_promoted"] == 1
+    assert ("b.py::b", "a.py::a", "extends", "b.py") in _query(
+        db, "SELECT from_id, to_id, kind, owner_file FROM edges")
+
+    _sql(db, "INSERT INTO edges (from_id, to_id, kind, owner_file) "
+             "VALUES ('b.py::b', 'a.py::nope', 'calls', 'b.py')")
+    demoted = index_project(str(root), str(db))
+    assert demoted["edges_demoted"] == 1
+    assert not _query(
+        db, "SELECT 1 FROM edges WHERE to_id = 'a.py::nope'")
+
+
 def test_empty_project_stamps_once_then_noops(tmp_path, monkeypatch):
     root = tmp_path / "empty"
     root.mkdir()
