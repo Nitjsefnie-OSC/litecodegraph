@@ -16,6 +16,10 @@ All notable changes to litecodegraph. Format follows
 
 ### Added
 - `codegraph doctor` checks index health and reports parser versions in text or JSON.
+- Git-boundary mode (`git` vs filesystem-walk `fallback`) is stored in index
+  metadata, returned in the index result, and shown by `stats` and `doctor`;
+  databases with no recorded mode report `unknown`. Fallback is never
+  treated as incomplete.
 
 ### Fixed
 - Python package imports resolve calls through a unique submodule or package

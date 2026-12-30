@@ -131,12 +131,17 @@ Run `codegraph doctor` to check the index without rebuilding it. Before
 sharing the report, review local paths and file names. With `--json`,
 `status` is `ok` (exit 0), or `missing`, `unreadable`, `outdated`,
 `broken` (SQLite quick check or foreign key violations) or `incomplete` (exit 1). The
-`error` field explains failures. Unknown metadata is `null`.
+`error` field explains failures. Unknown metadata is `null`, except
+`git_boundary`, which is `git`, `fallback`, or `unknown` when no mode
+was recorded (for example a database predating git-boundary tracking).
 
 - `versions` lists litecodegraph, Python, tree-sitter and the installed grammar versions.
 - `db_path` and `project_root` identify the database and its project.
 - `schema_version` reports the layout (`current` or `legacy`). The database
   stores no numeric schema version. `resolver_version` and `id_version` are the stored markers.
+- `git_boundary` records whether the index used Git visibility (`git`)
+  or the filesystem-walk fallback (`fallback`); fallback is noted, never
+  treated as incomplete. `stats` reports the same field.
 - `index_complete` and `index_failed` describe the last indexing run.
   Missing or inconsistent completion records and missing project roots
   prevent a healthy verdict.
@@ -218,7 +223,10 @@ boundaries: **their internal source files are not recursively indexed** by
 the parent project Git-based file listing. This is intentional current
 behavior, not a claim that those files contain no code. Indexing outside a
 Git repository, or when Git cannot be run, falls back to the filesystem walk;
-that fallback does not apply Git ignore or nested-repository boundaries.
+that fallback does not apply Git ignore or nested-repository boundaries. The
+mode that built an index is stored in its metadata (`git_boundary`) and
+shown by `stats` and `doctor`; databases with no recorded mode report
+`unknown`.
 
 ## Docs
 

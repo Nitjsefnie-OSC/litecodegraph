@@ -30,6 +30,7 @@ from litecodegraph.core import (
     load_import_map,
     _find_db_bound,
     _validate_blast_hops,
+    _git_boundary_note,
     _completeness_warning,
     _check_text,
     _dumps,
@@ -221,7 +222,9 @@ def main():
             for key, value in report.items():
                 if key == "error" and value is None:
                     continue
-                if isinstance(value, dict):
+                if key == "git_boundary":
+                    value = _git_boundary_note(value)
+                elif isinstance(value, dict):
                     value = ", ".join(f"{k}={v}" for k, v in value.items()) or "none"
                 elif isinstance(value, list):
                     value = ", ".join(value) or "none"
