@@ -162,8 +162,10 @@ callers separately per candidate. `callers`/`blast` output is capped
 at 200 shown per matched symbol / per hop by default (`--limit N`,
 at least 1, no maximum; shown items are the lexicographically first
 full IDs): JSON always reports exact `total`/`truncated` (plus
-per-candidate totals and blast `hop_totals`), and text adds a
-`(+ N more)` line — a capped list is never silently partial. How DB binding and qualified IDs work:
+per-candidate totals and blast `hop_totals`; the callers top-level
+`total` sums over candidates), and text adds a `(+ N more)` line —
+a capped list is never silently partial. Error results (missing or
+ambiguous target) carry no list and keep their existing payload. How DB binding and qualified IDs work:
 [docs/how-it-works.md](docs/how-it-works.md).
 
 Requires Python 3.9+. `tree-sitter` and the language grammars install

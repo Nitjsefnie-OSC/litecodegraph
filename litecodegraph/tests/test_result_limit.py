@@ -175,3 +175,25 @@ def test_cli_and_mcp_happy_path_limit(tmp_path, monkeypatch, capsys):
         message, is_error = mcp._handle_tool(
             tool, {**args, "db": db, "limit": 1})
         assert not is_error and "(+ 4 more)" in message
+
+
+def test_huge_limit_is_valid(tmp_path, monkeypatch, capsys):
+    """No maximum means no maximum: a limit past SQLite's int64
+    range must return everything, not OverflowError/traceback."""
+    db, conn = _fanin(tmp_path)
+    try:
+        huge = 2 ** 63
+        result = json.loads(core.query_callers(
+            conn, "target", as_json=True, limit=huge))
+        assert result["total"] == 5 and result["truncated"] is False
+        assert len(result["callers"][0]["callers"]) == 5
+        blast = json.loads(core.query_blast(
+            conn, "target", hops=2, as_json=True, limit=huge))
+        assert blast["total"] == 10 and blast["truncated"] is False
+    finally:
+        conn.close()
+    monkeypatch.setattr(sys, "argv", [
+        "codegraph", "callers", "target", "--db", db,
+        "--limit", str(2 ** 63), "--json"])
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["total"] == 5
