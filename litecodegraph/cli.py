@@ -336,6 +336,21 @@ def main():
         except ValueError as e:
             _fail(e)
 
+    if args.command in ("callers", "blast", "search"):
+        # Legacy lookup text is validated before the DB
+        # lookup, like show/explore below: an empty/blank,
+        # over-long or lone-surrogate (undecodable argv bytes
+        # via surrogateescape) query/symbol/target is a clean
+        # error on stderr with exit 1 — in text and --json
+        # mode alike, never an envelope, a traceback from
+        # SQLite/print(), or a missing-DB error masking it.
+        field = {"callers": "symbol", "blast": "target",
+                 "search": "query"}[args.command]
+        value = getattr(args, field)
+        problem = _check_text(field, value)
+        if problem:
+            _fail(problem)
+
     if args.command in ("show", "explore"):
         # Validate the lookup text before the DB lookup: a
         # lone surrogate (undecodable argv bytes arrive via

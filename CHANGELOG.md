@@ -38,6 +38,27 @@ All notable changes to litecodegraph. Format follows
   treated as incomplete.
 
 ### Fixed
+- **Legacy validation pass.** The legacy MCP tools
+  (`codegraph_index`/`search`/`callers`/`blast`/`stats`) now validate
+  every argument before any DB lookup or indexing — required
+  query/symbol/target text (non-empty, at most 2048 characters, no
+  lone surrogates), index `path`, `db` (non-empty string or null),
+  `force` (a real boolean, so `"false"` no longer rebuilds) and
+  `limit`/`hops` — collecting all problems into one plain-text
+  `ERROR: ...` `isError` result instead of a KeyError, a silently
+  defaulted value, or a missing-index error masking the real
+  problem; unknown arguments are still ignored and no schema
+  changed. The same text contract now applies in core
+  `query_search`/`query_callers`/`query_blast` (ValueError) and the
+  CLI `search`/`callers`/`blast` commands (clean stderr error,
+  exit 1, before the DB lookup, in text and `--json` mode), and
+  `index_project` rejects a non-boolean `force`. Search's LIKE
+  fallback now escapes `\`, `%` and `_`, so those characters match
+  literally instead of widening the match. A truthy non-object
+  import map (e.g. a list config) is a clean
+  `invalid import map: expected object, got ...` error instead of
+  a traceback, while falsy configs (`[]`, `null`,
+  `{"import_map": null}`) still mean no remapping.
 - Concurrent index runs on the same DB are now serialized by an OS advisory
   lockfile (`<db>.lock`, never deleted; a crashed holder's lock is released
   by the kernel). A second run waits up to 30 seconds, then fails naming the
